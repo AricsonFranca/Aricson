@@ -1,0 +1,9 @@
+# Dados reais: nunca enviar
+robo_musica/config.json
+robo_musica.zip
+perfis/
+mapa/
+evidencias/
+relatorios/
+homologacao.json
+__pycache__/

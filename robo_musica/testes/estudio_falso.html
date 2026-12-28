@@ -1,0 +1,27 @@
+<!doctype html><meta charset="utf-8"><title>Imitação do TikTok Studio (somente testes)</title>
+<div id="conta"></div><main id="app"></main>
+<script>
+// Estado "do servidor" em localStorage; o editor trabalha numa cópia até salvar.
+const E = JSON.parse(localStorage.estado || 'null') || {conta:'@teste', itens:[], faixas:[], falha:''};
+const salvar = () => localStorage.estado = JSON.stringify(E);
+const app = document.getElementById('app'); document.getElementById('conta').textContent = E.conta;
+let atual, copia, alvo;
+const tela = h => app.innerHTML = h;
+function lista(){ tela(E.falha==='captcha' ? '<p>Verifique para continuar</p>' :
+  E.itens.map((x,i)=>`<div class="linha"><span class="titulo">${x.titulo}</span><button class="lapis" aria-label="Editar rascunho" onclick="detalhes(${i})">✎</button><button>Excluir</button></div>`).join('')); }
+function detalhes(i){ atual=i; copia=structuredClone(E.itens[i]); telaDetalhes(); }
+function telaDetalhes(){ tela(`<button>Editar</button><button onclick="editor()">Sons</button><button>Texto</button>
+  <button onclick="gravar()">Salvar rascunho</button><button onclick="E.publicou=1;salvar()">Programar</button>`); }
+function gravar(){ if(E.falha!=='nao_salva') E.itens[atual]=copia; E.salvamentos=(E.salvamentos||0)+1; salvar(); lista(); }
+let rascunhoEditor;
+function editor(){ rascunhoEditor=structuredClone(copia); alvo=null; desenhar('Para você'); }
+function desenhar(aba){ const m=rascunhoEditor.musica;
+  tela(`<button onclick="telaDetalhes()">Cancelar</button><button onclick="copia=rascunhoEditor;telaDetalhes()">Salvar</button>
+  <div><span>Para você</span><span onclick="desenhar('Recente')">Recente</span></div>
+  ${aba==='Recente'?E.faixas.map(f=>`<div class="faixa"><b>${f}</b><button class="mais" onclick="incluir('${f}')">+</button></div>`).join(''):'<div class="faixa"><b>Loop On Me</b><button class="mais">+</button></div>'}
+  <div class="video" onclick="alvo='original';desenhar('${aba}')">vídeo</div>
+  ${m?`<div class="musica" onclick="alvo='musica';desenhar('${aba}')">${m.nome}</div>`:''}
+  ${alvo?`<input class="db" value="${alvo==='musica'?m.db:rascunhoEditor.original}" onkeydown="if(event.key==='Enter'){alvo==='musica'?rascunhoEditor.musica.db=+value:rascunhoEditor.original=+value}">`:''}`); }
+function incluir(f){ rascunhoEditor.musica={nome:f,db:0}; desenhar('Recente'); }
+lista();
+</script>

@@ -324,6 +324,8 @@ def executar(config, conta, pagina, pasta_dados, rascunho=None, todos=False, gra
     pasta = Path(pasta_dados)
     arquivo_prova = pasta / "homologacao.json"
     provas = ler_json(arquivo_prova, {})
+    arquivo_concluidos = pasta / "concluidos.json"  # para o próximo lote seguir de onde este parou
+    concluidos = ler_json(arquivo_concluidos, {})
     if todos and gravar and conta not in provas:
         raise Parar("Antes do lote, valide um único rascunho desta conta com --rascunho e --gravar")
     limpar_antigos(pasta / "evidencias")
@@ -332,7 +334,12 @@ def executar(config, conta, pagina, pasta_dados, rascunho=None, todos=False, gra
     comeco = time.monotonic()
     antes = robo.titulos()
     if todos:
-        fila = [t for t in antes if not pausado(t, robo.dados_conta)][:limite]
+        # Se um pausado não for reconhecido pela legenda, ele poderia ser alterado: melhor parar.
+        sumidos = [p for p in robo.dados_conta.get("pausados", []) if not any(p.lower() in t.lower() for t in antes)]
+        if sumidos:
+            raise Parar(f"Não reconheci na lista os rascunhos pausados {sumidos}. Ajuste 'pausados' no config.json")
+        prontos = concluidos.get(conta, [])
+        fila = [t for t in antes if not pausado(t, robo.dados_conta) and t not in prontos][:limite]
     else:
         fila = escolher(antes, rascunho, robo.dados_conta)
 
@@ -359,6 +366,9 @@ def executar(config, conta, pagina, pasta_dados, rascunho=None, todos=False, gra
                 break
             relatorio["itens"].append({"titulo": titulo, **resultado})
             print(f"{resultado['status']}: {titulo[:70]}")
+            if resultado["status"] in ("MUSICA_VALIDADA", "JA_TEM_MUSICA"):
+                concluidos[conta] = sorted({*concluidos.get(conta, []), titulo})
+                gravar_json(arquivo_concluidos, concluidos)
             if resultado["status"] == "MUSICA_VALIDADA" and conta not in provas:
                 provas[conta] = {"titulo": titulo, "em": datetime.now().isoformat(timespec="seconds")}
                 gravar_json(arquivo_prova, provas)

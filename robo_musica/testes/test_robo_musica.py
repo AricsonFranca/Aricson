@@ -117,9 +117,20 @@ class Testes(unittest.TestCase):
             self.rodar(todos=True, gravar=True)
         self.rodar(rascunho="Escorredor", gravar=True)
         r = self.rodar(todos=True, gravar=True)
-        self.assertEqual([i["status"] for i in r["itens"]], ["JA_TEM_MUSICA", "MUSICA_VALIDADA"])
+        self.assertEqual([i["status"] for i in r["itens"]], ["MUSICA_VALIDADA"])  # o já pronto não repete
         self.assertNotIn("musica", self.estado()["itens"][2])
         self.assertEqual(self.estado()["salvamentos"], 2)
+
+    def test_lotes_seguidos_avancam(self):
+        self.preparar(itens=[{"titulo": t, "original": 0} for t in ("A1", "B1", "C1", "Pausado X")])
+        rm.gravar_json(Path(self.tmp.name) / "homologacao.json", {"@teste": {}})
+        feitos = [[i["titulo"] for i in self.rodar(todos=True, gravar=True, limite=1)["itens"]] for _ in range(4)]
+        self.assertEqual(feitos, [["A1"], ["B1"], ["C1"], []])
+
+    def test_pausado_nao_reconhecido_impede_o_lote(self):
+        self.cfg["contas"]["@teste"]["pausados"].append("Outro nome")
+        with self.assertRaisesRegex(rm.Parar, "Outro nome"):
+            self.rodar(todos=True)
 
     def test_pausado_recusado(self):
         with self.assertRaisesRegex(rm.Parar, "pausado"):

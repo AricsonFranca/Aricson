@@ -1,11 +1,12 @@
 # Dados reais: nunca enviar
-robo_musica/config.json
-robo_musica.zip
+abu/config.json
+abu.zip
 perfis/
 mapa/
 evidencias/
 relatorios/
 homologacao.json
 __pycache__/
-robo_musica/*.bat
+abu/*.bat
 concluidos.json
+abu/ESPECIFICACAO.md

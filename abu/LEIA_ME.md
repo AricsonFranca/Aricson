@@ -1,4 +1,4 @@
-# Robô de música para o TikTok Studio Web
+# ABU — robô de inclusão de rascunhos do TikTok Studio Web
 
 Adiciona uma faixa da biblioteca comercial aos rascunhos, no volume configurado. Roda localmente, sem IA.
 Nunca publica, agenda, vincula produto ou autoriza anúncio.
@@ -9,10 +9,10 @@ o botão da foto do perfil e o campo de volume da música.
 
     pip install playwright
     copy config.exemplo.json config.json   (preencha contas, faixas e pausados)
-    python robo_musica.py entrar   --conta "@sua_conta"
-    python robo_musica.py executar --conta "@sua_conta" --rascunho "trecho do texto" [--gravar]
-    python robo_musica.py executar --conta "@sua_conta" --todos --gravar --limite 5
-    python robo_musica.py ordem    --conta "@sua_conta" --todos --gravar --limite 5 --autorizado
+    python abu.py entrar   --conta "@sua_conta"
+    python abu.py executar --conta "@sua_conta" --rascunho "trecho do texto" [--gravar]
+    python abu.py executar --conta "@sua_conta" --todos --gravar --limite 5
+    python abu.py ordem    --conta "@sua_conta" --todos --gravar --limite 5 --autorizado
 
 - Sem `--gravar`, apenas simula: cancela, reabre o rascunho e confirma que nada mudou.
 - A faixa é escolhida pelo ID e só com o filtro Uso comercial ativo, pois há faixas com o mesmo nome.
@@ -23,5 +23,5 @@ o botão da foto do perfil e o campo de volume da música.
 
 Nunca envie ao Git o `config.json`, os `.bat` nem as pastas `perfis` (contém o login) e `mapa`.
 
-Testes: `python testes/test_robo_musica.py`
+Testes: `python testes/test_abu.py`
 (`ROBO_TESTE_CHROMIUM` aponta para outro Chromium, se necessário).

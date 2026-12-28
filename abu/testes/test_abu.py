@@ -13,7 +13,7 @@ from playwright.sync_api import sync_playwright
 
 AQUI = Path(__file__).resolve().parent
 sys.path.insert(0, str(AQUI.parent))
-import robo_musica as rm
+import abu as rm
 
 A = {"id": "101", "nome": "Faixa A", "tempo": "00:41"}
 A_LONGA = {"id": "102", "nome": "Faixa A", "tempo": "01:23"}  # mesmo nome, outra faixa
@@ -211,7 +211,9 @@ class Testes(unittest.TestCase):
         cfg = Path(self.tmp.name) / "c.json"
         fila = Path(self.tmp.name) / "fila"
         (fila / "inbox").mkdir(parents=True)
-        self.cfg["ordem"]["fila"] = str(fila)
+        self.assertEqual(rm.main(["ordem", "--conta", "@teste", "--config", str(AQUI.parent / "config.exemplo.json"),
+                                  "--todos", "--limite", "1", "--autorizado"]), 2)  # desativado por padrão
+        self.cfg["ordem"].update(fila=str(fila), habilitada=True)
         self.cfg["pasta_dados"] = self.tmp.name
         rm.gravar_json(cfg, self.cfg)
         base = ["ordem", "--conta", "@teste", "--config", str(cfg), "--todos"]

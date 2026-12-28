@@ -1,6 +1,6 @@
 {
   "url_rascunhos": "https://www.tiktok.com/tiktokstudio/content?tab=draft",
-  "pasta_dados": "%LOCALAPPDATA%\\robo_musica",
+  "pasta_dados": "%LOCALAPPDATA%\\abu",
   "volume_musica_db": -40,
   "volume_original_db": 0,
   "faixas": [
@@ -45,6 +45,9 @@
     "fila": "%LOCALAPPDATA%\\fila",
     "orquestrador": "nome",
     "frente": "nome da frente",
-    "politica": "nome da política"
-  }
+    "politica": "nome da política",
+    "habilitada": false
+  },
+  "executor": "abu",
+  "decisoes_do_titular": {}
 }

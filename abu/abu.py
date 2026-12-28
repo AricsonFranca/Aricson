@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Robô de música do TikTok Studio Web.
+"""ABU — robô de inclusão de rascunhos do TikTok Studio Web.
 
-Adiciona a faixa comercial em rascunhos, a -40 dB, sem IA e sem tokens.
-Nunca publica, agenda, vincula produto ou autoriza anúncio.
+VERSÃO DE TRANSIÇÃO: por enquanto só inclui a música. A inclusão completa do rascunho
+(vídeo, capa, descrição, formulário e verificações) depende do mapeamento das telas que faltam.
+Sem IA e sem tokens. Nunca publica, agenda, vincula produto ou autoriza anúncio.
 
 Comandos:
   entrar    abre o navegador do robô para o login manual
   mapear    registra os elementos da tela para calibrar o config.json
   executar  processa um rascunho (--rascunho) ou todos (--todos)
-  ordem     coloca o "executar" na fila local do orquestrador (exige --autorizado)
+  ordem     DESATIVADO até o orquestrador fornecer a autorização e o registro da ordem
 
 Sem --gravar, "executar" apenas simula: faz tudo e cancela no final.
 Códigos de saída: 0 = ok, 1 = falha em rascunho, 2 = não pôde começar.
@@ -343,7 +344,7 @@ def executar(config, conta, pagina, pasta_dados, rascunho=None, todos=False, gra
     else:
         fila = escolher(antes, rascunho, robo.dados_conta)
 
-    relatorio = {"inicio": datetime.now().isoformat(timespec="seconds"), "executor": config.get("executor", "robo_musica"),
+    relatorio = {"inicio": datetime.now().isoformat(timespec="seconds"), "executor": config.get("executor", "abu"),
                  "conta": conta, "modo": "GRAVAR" if gravar else "SIMULAR", "rascunhos_antes": len(antes),
                  "pausados_preservados": [t for t in antes if pausado(t, robo.dados_conta)],
                  "itens": [], "sucesso": True}
@@ -463,13 +464,13 @@ def criar_ordem(config, conta, argumentos, agora=None):
     regra = config["ordem"]
     agora = agora or datetime.now(timezone.utc)
     marca = f"{agora:%Y%m%dT%H%M%SZ}"
-    ordem_id = f"ROBO-MUSICA-{conta.lstrip('@').replace('.', '-')}-{marca}"
-    programa = PASTA / "robo_musica.py"
+    ordem_id = f"ABU-{conta.lstrip('@').replace('.', '-')}-{marca}"
+    programa = PASTA / "abu.py"
     objetivo = f"Incluir música comercial em rascunhos de {conta}, sem publicar nem programar"
     resumo = lambda texto: hashlib.sha256(texto.encode()).hexdigest()
     registro = {
         "task_id": ordem_id, "objective_hash": resumo(objetivo), "owner_front": regra["frente"],
-        "risk_class": "B", "orchestrator_of_record": regra["orquestrador"], "executor_of_record": "robo_musica",
+        "risk_class": "B", "orchestrator_of_record": regra["orquestrador"], "executor_of_record": "abu",
         "execution_surface": "TikTok Studio Web (rascunhos)", "checkpoint_ref": ordem_id,
         "target_component": f"rascunhos:{conta}", "input_state_hash": resumo(marca + " ".join(argumentos)),
         "duplicate_check": {"status": "CLEAR"}, "role_boundary_check": {"status": "PASS"},
@@ -512,6 +513,10 @@ def main(argv=None):
             raise Parar(f"Conta desconhecida. Opções: {', '.join(config['contas'])}")
         pasta_dados = Path(os.path.expandvars(config["pasta_dados"]))
         if a.comando == "ordem":
+            # Desativado: a ordem não pode atestar sozinha autorização e verificações.
+            # A autorização, o registro e o hash aprovado do programa virão do orquestrador.
+            if not config.get("ordem", {}).get("habilitada"):
+                raise Parar("Comando 'ordem' desativado até o orquestrador fornecer autorização e registro")
             if not a.autorizado:
                 raise Parar("A ordem só é criada com --autorizado")
             if a.todos and not 1 <= (a.limite or 0) <= 5:

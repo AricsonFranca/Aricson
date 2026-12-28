@@ -15,11 +15,10 @@ AQUI = Path(__file__).resolve().parent
 sys.path.insert(0, str(AQUI.parent))
 import robo_musica as rm
 
-SELETORES = {
-    "conta_logada": "#conta", "linha_rascunho": ".linha", "titulo_rascunho": ".titulo",
-    "abrir_rascunho": ".lapis", "linha_faixa": ".faixa", "botao_mais": ".mais",
-    "barra_musica": ".musica", "clipe_video": ".video", "campo_db": ".db",
-}
+A = {"id": "101", "nome": "Faixa A", "tempo": "00:41"}
+A_LONGA = {"id": "102", "nome": "Faixa A", "tempo": "01:23"}  # mesmo nome, outra faixa
+B = {"id": "103", "nome": "Faixa B", "tempo": "00:30"}
+OUTRA = {"id": "104", "nome": "Outra", "tempo": "00:30"}
 
 
 class Silencioso(http.server.SimpleHTTPRequestHandler):
@@ -47,17 +46,16 @@ class Testes(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.cfg = rm.ler_json(AQUI.parent / "config.exemplo.json")
-        self.cfg["seletores"].update(SELETORES)  # botões de texto usam os seletores reais do config
         self.cfg.update(url_rascunhos=f"http://127.0.0.1:{self.srv.server_port}/estudio_falso.html",
-                        faixas=["Faixa A", "Faixa B"], contas={"@teste": {"navegador": None, "pausados": ["Pausado"]}},
-                        espera_ms=1500, espera_editor_ms=20, espera_salvar_ms=20,
+                        faixas=[{"nome": "Faixa A", "id": "101"}, {"nome": "Faixa B", "id": "103"}], contas={"@teste": {"navegador": None, "pausados": ["Pausado"]}},
+                        espera_ms=1500, espera_editor_ms=20, espera_salvar_ms=1500, espera_menu_ms=300,
                         espera_rolagem_ms=20, pausa_entre_itens_ms=0)
         self.pagina = self.nav.new_context().new_page()
         self.addCleanup(self.pagina.context.close)
         self.preparar()
 
     def preparar(self, **mudancas):
-        estado = {"conta": "@teste", "falha": "", "faixas": ["Outra", "Faixa A", "Faixa B"],
+        estado = {"conta": "@teste", "falha": "", "faixas": [OUTRA, A_LONGA, A, B],
                   "itens": [{"titulo": t, "original": 0} for t in ("Escorredor", "Bandeja", "Pausado X")]}
         estado.update(mudancas)
         self.pagina.goto(self.cfg["url_rascunhos"])
@@ -72,14 +70,44 @@ class Testes(unittest.TestCase):
     def test_simulacao_nao_altera(self):
         r = self.rodar(rascunho="Escorredor")
         self.assertEqual(r["itens"][0]["status"], "SIMULADO_OK")
+        self.assertEqual(r["itens"][0]["id"], "257251100000")
         self.assertNotIn("salvamentos", self.estado())
+        self.assertNotIn("musica", self.estado()["itens"][0])
+
+    def test_simulacao_que_salva_e_denunciada(self):
+        self.preparar(falha="cancelar_salva")
+        r = self.rodar(rascunho="Escorredor")
+        self.assertIn("alterou o rascunho", r["itens"][0]["motivo"])
+
+    def test_faixa_fora_do_uso_comercial(self):
+        self.preparar(faixas=[dict(A, comercial=False)])
+        r = self.rodar(rascunho="Bandeja", gravar=True)
+        self.assertIn("Nenhuma faixa autorizada", r["itens"][0]["motivo"])
+        self.assertNotIn("salvamentos", self.estado())
+
+    def test_musica_mais_longa_que_o_video_nao_salva(self):
+        self.preparar(falha="musica_longa")
+        r = self.rodar(rascunho="Bandeja", gravar=True)
+        self.assertIn("mais longa", r["itens"][0]["motivo"])
+        self.assertNotIn("salvamentos", self.estado())
+
+    def test_sem_menu_do_perfil_nao_segue(self):
+        self.preparar(falha="sem_menu")
+        with self.assertRaisesRegex(rm.Parar, "menu do perfil"):
+            self.rodar(todos=True)
+
+    def test_tempo_do_lote(self):
+        rm.gravar_json(Path(self.tmp.name) / "homologacao.json", {"@teste": {}})
+        self.cfg["tempo_maximo_lote_s"] = 0
+        r = self.rodar(todos=True, gravar=True)
+        self.assertEqual((len(r["itens"]), r["nao_processados"], r["sucesso"]), (1, ["Bandeja"], True))
 
     def test_grava_e_comprova(self):
         r = self.rodar(rascunho="escorredor", gravar=True)
         self.assertTrue(r["sucesso"], r)
         self.assertEqual(r["itens"][0]["status"], "MUSICA_VALIDADA")
         e = self.estado()
-        self.assertEqual(e["itens"][0]["musica"], {"nome": "Faixa A", "db": -40})
+        self.assertEqual(e["itens"][0]["musica"], {"nome": "Faixa A", "id": "101", "db": -40})
         self.assertEqual(e["itens"][0]["original"], 0)
         self.assertNotIn("publicou", e)
         self.assertTrue(Path(r["arquivo"]).exists())
@@ -104,11 +132,11 @@ class Testes(unittest.TestCase):
         self.assertNotIn("salvamentos", self.estado())
 
     def test_faixa_reserva(self):
-        self.preparar(faixas=["Faixa B"])
+        self.preparar(faixas=[B])
         self.assertEqual(self.rodar(rascunho="Bandeja")["itens"][0]["faixa"], "Faixa B")
 
     def test_faixa_nao_autorizada(self):
-        self.preparar(faixas=["Outra"])
+        self.preparar(faixas=[OUTRA, A_LONGA])
         r = self.rodar(rascunho="Bandeja", gravar=True)
         self.assertEqual(r["itens"][0]["status"], "ERRO")
         self.assertNotIn("salvamentos", self.estado())
@@ -160,10 +188,30 @@ class Testes(unittest.TestCase):
 
     def test_trava(self):
         caminho = Path(self.tmp.name) / "x.lock"
-        with rm.Trava(caminho):
-            with self.assertRaises(rm.Parar):
-                rm.Trava(caminho).__enter__()
-        self.assertFalse(caminho.exists())
+        for _ in range(2):  # a sobra do arquivo não bloqueia a execução seguinte
+            with rm.Trava(caminho):
+                with self.assertRaises(rm.Parar):
+                    rm.Trava(caminho).__enter__()
+
+    def test_entrar(self):
+        rm.entrar(self.pagina, self.cfg, "@teste", self.tmp.name, aguardar=lambda _: None)
+
+    def test_ordem_exige_autorizacao_e_limite(self):
+        cfg = Path(self.tmp.name) / "c.json"
+        fila = Path(self.tmp.name) / "fila"
+        (fila / "inbox").mkdir(parents=True)
+        self.cfg["ordem"]["fila"] = str(fila)
+        self.cfg["pasta_dados"] = self.tmp.name
+        rm.gravar_json(cfg, self.cfg)
+        base = ["ordem", "--conta", "@teste", "--config", str(cfg), "--todos"]
+        self.assertEqual(rm.main(base + ["--limite", "5"]), 2)
+        self.assertEqual(rm.main(base + ["--autorizado"]), 2)
+        self.assertEqual(rm.main(base + ["--autorizado", "--limite", "6"]), 2)
+        self.assertEqual(list((fila / "inbox").iterdir()), [])
+        self.assertEqual(rm.main(base + ["--autorizado", "--limite", "5", "--gravar"]), 0)
+        ordem = rm.ler_json(next((fila / "inbox").iterdir()))
+        self.assertEqual(ordem["payload"]["args"],
+                         ["executar", "--conta", "@teste", "--todos", "--limite", "5", "--gravar"])
 
 
 if __name__ == "__main__":

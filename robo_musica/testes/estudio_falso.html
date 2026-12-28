@@ -1,27 +1,50 @@
 <!doctype html><meta charset="utf-8"><title>Imitação do TikTok Studio (somente testes)</title>
-<div id="conta"></div><main id="app"></main>
+<style>.BaseClip__root{position:absolute;height:30px;left:0} .tempo{position:relative;height:90px;margin-top:20px}
+header{height:50px;text-align:right}</style>
+<header><button data-tt="Header_NewHeader_Clickable" onclick="menu()"><img width="30" height="30" alt=""></button><div id="menu"></div></header>
+<main id="app"></main>
 <script>
 // Estado "do servidor" em localStorage; o editor trabalha numa cópia até salvar.
+// Classes e atributos copiados do mapa real da tela (28/12/2026).
 const E = JSON.parse(localStorage.estado || 'null') || {conta:'@teste', itens:[], faixas:[], falha:''};
 const salvar = () => localStorage.estado = JSON.stringify(E);
-const app = document.getElementById('app'); document.getElementById('conta').textContent = E.conta;
-let atual, copia, alvo;
+const app = document.getElementById('app');
+let atual, copia, ed, alvo, aba, painel, comercial;
 const tela = h => app.innerHTML = h;
-function lista(){ tela(E.falha==='captcha' ? '<p>Verifique para continuar</p>' :
-  E.itens.map((x,i)=>`<div class="linha"><span class="titulo">${x.titulo}</span><button class="lapis" aria-label="Editar rascunho" onclick="detalhes(${i})">✎</button><button>Excluir</button></div>`).join('')); }
-function detalhes(i){ atual=i; copia=structuredClone(E.itens[i]); telaDetalhes(); }
-function telaDetalhes(){ tela(`<button>Editar</button><button onclick="editor()">Sons</button><button>Texto</button>
-  <button onclick="gravar()">Salvar rascunho</button><button onclick="E.publicou=1;salvar()">Programar</button>`); }
-function gravar(){ if(E.falha!=='nao_salva') E.itens[atual]=copia; E.salvamentos=(E.salvamentos||0)+1; salvar(); lista(); }
-let rascunhoEditor;
-function editor(){ rascunhoEditor=structuredClone(copia); alvo=null; desenhar('Para você'); }
-function desenhar(aba){ const m=rascunhoEditor.musica;
-  tela(`<button onclick="telaDetalhes()">Cancelar</button><button onclick="copia=rascunhoEditor;telaDetalhes()">Salvar</button>
-  <div><span>Para você</span><span onclick="desenhar('Recente')">Recente</span></div>
-  ${aba==='Recente'?E.faixas.map(f=>`<div class="faixa"><b>${f}</b><button class="mais" onclick="incluir('${f}')">+</button></div>`).join(''):'<div class="faixa"><b>Loop On Me</b><button class="mais">+</button></div>'}
-  <div class="video" onclick="alvo='original';desenhar('${aba}')">vídeo</div>
-  ${m?`<div class="musica" onclick="alvo='musica';desenhar('${aba}')">${m.nome}</div>`:''}
-  ${alvo?`<input class="db" value="${alvo==='musica'?m.db:rascunhoEditor.original}" onkeydown="if(event.key==='Enter'){alvo==='musica'?rascunhoEditor.musica.db=+value:rascunhoEditor.original=+value}">`:''}`); }
-function incluir(f){ rascunhoEditor.musica={nome:f,db:0}; desenhar('Recente'); }
+const icone = n => `<span data-icon="${n}">*</span>`;
+function menu(){ const m=document.getElementById('menu');
+  if(E.falha==='sem_menu') return;
+  m.innerHTML = m.innerHTML ? '' : `<div data-tt="Header_NewHeader_TUXMenu"><a class="TUXMenuItem" href="https://www.tiktok.com/${E.conta}">Perfil</a></div>`; }
+addEventListener('keydown', e => { if(e.key==='Escape') document.getElementById('menu').innerHTML=''; });
+function lista(){ history.replaceState(0,'',location.pathname);
+  tela(E.falha==='captcha' ? '<p>Verifique para continuar</p>' : '<div>Cabeçalho</div>' + E.itens.map((x,i)=>`
+  <div data-tt="components_DraftRowLayout_FlexRow"><span data-tt="components_DraftCells_TruncateText"><span data-tt="components_DraftCells_TUXText">${x.titulo}</span></span>
+  <button data-tt="components_DraftCells_Clickable" onclick="detalhes(${i})">${icone('Pen')}</button>
+  <button data-tt="components_DraftCells_Clickable">${icone('Trash')}Excluir</button></div>`).join('')); }
+function detalhes(i){ atual=i; copia=structuredClone(E.itens[i]); history.replaceState(0,'','?draft='+(257251100000+i)); telaDetalhes(); }
+function telaDetalhes(processando){ tela(`<button class="editor-entrance">${icone('Scissors')}Editar</button>
+  <button class="editor-entrance" data-button-name="sounds" onclick="editor()">${icone('MusicNote')}Sons</button>
+  <button data-e2e="save_draft_button" aria-disabled="${!!processando}" onclick="gravar()">Salvar rascunho</button>
+  <button data-e2e="post_video_button" onclick="E.publicou=1;salvar()">Programar</button>`);
+  if(processando) setTimeout(telaDetalhes, 300); }
+function gravar(){ if(E.falha!=='nao_salva') E.itens[atual]=copia; E.salvamentos=(E.salvamentos||0)+1; salvar(); setTimeout(lista,100); }
+function editor(){ ed=structuredClone(copia); alvo=null; aba='para'; painel=false; comercial=false; desenhar(); }
+function cancelar(){ if(E.falha==='cancelar_salva'){ E.itens[atual]=ed; salvar(); } telaDetalhes(); }
+function confirmar(){ copia=ed; telaDetalhes(true); }
+function volume(v){ if(alvo==='musica') ed.musica.db=+v; else ed.original=+v; }
+function desenhar(){ const m=ed.musica, f = aba==='recente' ? E.faixas.filter(x=>!comercial||x.comercial!==false) : [{id:'9',nome:'Loop On Me',tempo:'00:30'}];
+  tela(`<div class="clip-forge-editor-header-right"><button class="Button__root Button__root--type-neutral" onclick="cancelar()">Cancelar</button>
+  <button class="Button__root Button__root--type-primary" onclick="confirmar()">Salvar</button></div>
+  <button role="tab" aria-controls="panel-for_you">Para você</button><button role="tab" aria-controls="panel-recent_use" onclick="aba='recente';desenhar()">Recente</button>
+  <div class="MusicPanelFilterIconTrigger__trigger" onclick="painel=!painel;desenhar()">Filtro</div>
+  ${painel?`<div class="MusicPanelFilter__popoverContainer"><div class="MusicPanelFormRadioGroup__wrap"><div class="MusicPanelFormRadioGroup__option ${comercial?'MusicPanelFormRadioGroup__optionActive':''}" onclick="comercial=!comercial;desenhar()">Uso comercial</div></div>
+    <div class="MusicPanelFormRadioGroup__wrap"><div class="MusicPanelFormRadioGroup__option">Curta</div><div class="MusicPanelFormRadioGroup__option">Longa</div></div></div>`:''}
+  <div role="tabpanel">${f.map(x=>`<div role="listitem" data-item-id="${x.id}"><div class="MusicPanelMusicItem__wrap"><div class="MusicPanelMusicItem__container">
+    <div class="MusicPanelMusicItem__infoBasicTitle">${x.nome}</div><span>${x.tempo||''}</span>
+    <button class="Button__root Button__root--type-primary" onclick="incluir('${x.id}')">${icone('PlusBold')}</button></div></div></div>`).join('')}</div>
+  <div class="tempo"><div class="BaseClip__root" style="top:0;width:400px" onclick="alvo='original';desenhar()"><div class="VideoClip__root">vídeo</div></div>
+  ${m?`<div class="BaseClip__root" style="top:40px;width:${E.falha==='musica_longa'?700:400}px" onclick="alvo='musica';desenhar()"><div class="AudioClip__root">${m.nome}</div></div>`:''}</div>
+  ${alvo?`<label class="PropSettingInput__wrap"><input class="PropSettingInput__input" maxlength="3" value="${alvo==='musica'?m.db:ed.original}" onkeydown="if(event.key==='Enter')volume(value)">dB</label>`:''}`); }
+function incluir(id){ ed.musica={nome:E.faixas.find(x=>x.id===id).nome, id, db:0}; desenhar(); }
 lista();
 </script>

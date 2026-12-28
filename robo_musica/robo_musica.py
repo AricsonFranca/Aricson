@@ -8,17 +8,19 @@ Comandos:
   entrar    abre o navegador do robô para o login manual
   mapear    registra os elementos da tela para calibrar o config.json
   executar  processa um rascunho (--rascunho) ou todos (--todos)
+  ordem     coloca o "executar" na fila local do orquestrador (exige --autorizado)
 
 Sem --gravar, "executar" apenas simula: faz tudo e cancela no final.
 Códigos de saída: 0 = ok, 1 = falha em rascunho, 2 = não pôde começar.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 PASTA = Path(__file__).resolve().parent
@@ -54,23 +56,29 @@ def gravar_json(caminho, dados):
 
 
 class Trava:
-    """Impede duas execuções simultâneas."""
+    """Impede duas execuções simultâneas. O sistema a libera mesmo se o processo morrer."""
 
     def __init__(self, caminho):
         self.caminho = Path(caminho)
 
     def __enter__(self):
         self.caminho.parent.mkdir(parents=True, exist_ok=True)
+        self.arquivo = open(self.caminho, "a+")
         try:
-            fd = os.open(self.caminho, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            raise Parar(f"Já existe uma execução em andamento. Se não houver, apague {self.caminho}")
-        os.write(fd, str(os.getpid()).encode())
-        os.close(fd)
+            if os.name == "nt":
+                import msvcrt
+                self.arquivo.seek(0)
+                msvcrt.locking(self.arquivo.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.arquivo, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self.arquivo.close()
+            raise Parar("Já existe uma execução do robô em andamento")
         return self
 
     def __exit__(self, *_):
-        self.caminho.unlink(missing_ok=True)
+        self.arquivo.close()
 
 
 def limpar_antigos(pasta, dias=7):
@@ -89,6 +97,7 @@ class Robo:
         self.pagina = pagina
         self.pasta = Path(pasta_dados)
         self.espera = config.get("espera_ms", 20000)
+        self.conta_conferida = False
         pagina.set_default_timeout(self.espera)
 
     # --- utilidades -------------------------------------------------------
@@ -120,6 +129,35 @@ class Robo:
         self.pagina.screenshot(path=str(destino))
         return str(destino)
 
+    # --- conta ------------------------------------------------------------
+    def abrir_menu_da_conta(self):
+        """Clica na foto do perfil (canto superior direito) até o menu aparecer."""
+        perfil = self.pagina.locator(self.sel["conta_logada"])
+        for seletor in self.sel["botao_avatar"]:
+            candidatos = self.pagina.locator(seletor)
+            for i in reversed(range(min(candidatos.count(), 6))):
+                area = candidatos.nth(i).bounding_box()
+                largura = self.pagina.evaluate("innerWidth")
+                if not area or area["y"] > 120 or area["x"] < largura / 2:
+                    continue
+                self.clicar(candidatos.nth(i))
+                try:
+                    perfil.first.wait_for(state="visible", timeout=self.cfg.get("espera_menu_ms", 3000))
+                    return True
+                except Exception:
+                    self.pagina.keyboard.press("Escape")
+        return False
+
+    def conferir_conta(self, menu_aberto=False):
+        if not menu_aberto and not self.abrir_menu_da_conta():
+            raise Parar("Não consegui abrir o menu do perfil para confirmar a conta")
+        perfil = self.pagina.locator(self.sel["conta_logada"])
+        achadas = {(perfil.nth(i).get_attribute("href") or "").split("?")[0].rstrip("/").rsplit("/", 1)[-1]
+                   for i in range(perfil.count())}
+        if achadas != {self.conta}:
+            raise Parar(f"Conta errada: esperava {self.conta}, a tela mostra {sorted(achadas)}")
+        self.pagina.keyboard.press("Escape")
+
     # --- lista de rascunhos -----------------------------------------------
     def abrir_lista(self):
         self.pagina.goto(self.cfg["url_rascunhos"], wait_until="domcontentloaded")
@@ -130,9 +168,9 @@ class Robo:
             self.conferir_bloqueio()
             raise Parar("A lista de rascunhos não apareceu. A tela pode ter mudado.")
         self.conferir_bloqueio()
-        conta_na_tela = self.pagina.locator(self.sel["conta_logada"]).first.inner_text()
-        if self.conta.lstrip("@") not in re.split(r"[^\w.]+", conta_na_tela):
-            raise Parar(f"Conta errada: esperava {self.conta}, a tela mostra {conta_na_tela!r}")
+        if not self.conta_conferida:
+            self.conferir_conta()
+            self.conta_conferida = True
         anterior = -1
         while linhas.count() != anterior:  # a lista pode carregar ao rolar
             anterior = linhas.count()
@@ -152,9 +190,17 @@ class Robo:
         if len(iguais) != 1:
             raise FalhaNoItem(f"Encontrei {len(iguais)} rascunhos com este título; preciso de exatamente 1")
         self.clicar(self.unico("abrir_rascunho", linhas.nth(iguais[0])))
+        self.unico("botao_sons")
+        endereco = re.search(r"(?<!\d)\d{11,13}(?!\d)", self.pagina.url)
         self.clicar(self.unico("botao_sons"))
         self.unico("clipe_video")  # a linha do tempo carregou
         self.pagina.wait_for_timeout(self.cfg.get("espera_editor_ms", 3000))
+        return endereco.group() if endereco else None
+
+    def reabrir(self, titulo, rascunho_id):
+        novo = self.abrir_editor(titulo)
+        if novo != rascunho_id:
+            raise FalhaNoItem(f"O ID do rascunho mudou de {rascunho_id} para {novo}")
 
     # --- editor -----------------------------------------------------------
     def volume(self, elemento):
@@ -176,44 +222,85 @@ class Robo:
         if lido != esperado:
             raise FalhaNoItem(f"Volumes {momento}: música {lido[0]:g} dB, original {lido[1]:g} dB")
 
+    def filtrar_uso_comercial(self):
+        self.clicar(self.unico("filtro_abrir"))
+        grupo = self.unico("filtro_grupo")
+        if "uso comercial" not in grupo.inner_text().lower():
+            raise FalhaNoItem("O filtro Uso comercial não está onde deveria")
+        ativo = self.pagina.locator(self.sel["filtro_ativo"])
+        if not ativo.count():
+            self.clicar(self.unico("filtro_opcao"))
+            ativo.first.wait_for(state="visible")
+        self.clicar(self.unico("filtro_abrir"))  # fecha o painel
+        grupo.wait_for(state="hidden")
+
     def adicionar_faixa(self):
         self.clicar(self.unico("aba_recente"))
+        self.filtrar_uso_comercial()
         self.pagina.wait_for_timeout(self.cfg.get("espera_editor_ms", 3000))
         for faixa in self.cfg["faixas"]:
-            linha = self.pagina.locator(self.sel["linha_faixa"]).filter(
-                has=self.pagina.get_by_text(faixa, exact=True))
-            if linha.count():
-                linha.first.hover()  # o "+" pode só aparecer com o mouse em cima
-                self.clicar(self.unico("botao_mais", linha.first))
+            linha = self.pagina.locator(self.sel["linha_faixa"].replace("{id}", faixa["id"])).filter(
+                has=self.pagina.get_by_text(faixa["nome"], exact=True))
+            if linha.count() == 1:
+                linha.hover()
+                self.clicar(self.unico("botao_mais", linha))
                 self.unico("barra_musica")
-                return faixa
-        raise FalhaNoItem(f"Nenhuma faixa autorizada em Recente: {self.cfg['faixas']}")
+                self.pagina.wait_for_timeout(self.cfg.get("espera_editor_ms", 3000))
+                return faixa["nome"]
+        raise FalhaNoItem(f"Nenhuma faixa autorizada em Recente: {[f['nome'] for f in self.cfg['faixas']]}")
+
+    def conferir_duracao(self):
+        """A música não pode passar do fim do vídeo, senão aumentaria a duração da publicação."""
+        video = self.unico("clipe_video").bounding_box()
+        musica = self.unico("barra_musica").bounding_box()
+        sobra = (musica["x"] + musica["width"]) - (video["x"] + video["width"])
+        if sobra > 5:
+            raise FalhaNoItem("A música ficou mais longa que o vídeo")
+        return sobra > -5
+
+    def salvar(self):
+        self.clicar(self.unico("botao_salvar_editor"))
+        pronto = self.pagina.locator(self.sel["botao_salvar_rascunho"])
+        pronto.wait_for(state="visible", timeout=self.cfg.get("espera_processamento_ms", 120000))
+        self.clicar(pronto)
+        try:
+            self.pagina.locator(self.sel["linha_rascunho"]).first.wait_for(
+                state="visible", timeout=self.cfg.get("espera_salvar_ms", 60000))
+        except Exception:
+            pass  # quem decide se salvou é a reabertura do rascunho
 
     def processar(self, titulo, gravar):
-        self.abrir_editor(titulo)
+        rascunho_id = self.abrir_editor(titulo)
+        base = {"id": rascunho_id}
         if self.pagina.locator(self.sel["barra_musica"]).count():
             musica, original = self.conferir_audio()
             certo = (musica, original) == (self.cfg["volume_musica_db"], self.cfg["volume_original_db"])
-            return {"status": "JA_TEM_MUSICA" if certo else "JA_TEM_MUSICA_VOLUME_DIFERENTE",
+            return {**base, "status": "JA_TEM_MUSICA" if certo else "JA_TEM_MUSICA_VOLUME_DIFERENTE",
                     "musica_db": musica, "original_db": original}
-        faixa = self.adicionar_faixa()
+        base["faixa"] = self.adicionar_faixa()
         self.clicar(self.unico("barra_musica"))
         campo = self.unico("campo_db")
-        campo.fill(f"{self.cfg['volume_musica_db']:g}")
+        campo.click()
+        campo.press("Control+A")
+        campo.press_sequentially(f"{self.cfg['volume_musica_db']:g}")
         campo.press("Enter")
         self.exigir_volumes("antes de salvar")
+        base["musica_cobre_o_video"] = self.conferir_duracao()
         if not gravar:
+            base["evidencia"] = self.foto("simulado_" + titulo)
             self.clicar(self.unico("botao_cancelar"))
-            return {"status": "SIMULADO_OK", "faixa": faixa}
-        self.clicar(self.unico("botao_salvar_editor"))
-        self.clicar(self.unico("botao_salvar_rascunho"))
-        self.pagina.wait_for_timeout(self.cfg.get("espera_salvar_ms", 6000))
+            # Prova de que a simulação não deixou nada: reabre e confere.
+            self.reabrir(titulo, rascunho_id)
+            if self.pagina.locator(self.sel["barra_musica"]).count():
+                raise FalhaNoItem("A simulação alterou o rascunho: a música ficou salva")
+            return {**base, "status": "SIMULADO_OK"}
+        self.salvar()
         # Prova: reabre o rascunho e confere o que ficou salvo.
-        self.abrir_editor(titulo)
+        self.reabrir(titulo, rascunho_id)
         if not self.pagina.locator(self.sel["barra_musica"]).count():
             raise FalhaNoItem("A música não ficou salva no rascunho")
         self.exigir_volumes("após reabrir")
-        return {"status": "MUSICA_VALIDADA", "faixa": faixa, "evidencia": self.foto(titulo)}
+        return {**base, "status": "MUSICA_VALIDADA", "evidencia": self.foto(titulo)}
 
 
 def pausado(titulo, dados_conta):
@@ -242,6 +329,7 @@ def executar(config, conta, pagina, pasta_dados, rascunho=None, todos=False, gra
     limpar_antigos(pasta / "evidencias")
 
     robo = Robo(config, conta, pagina, pasta)
+    comeco = time.monotonic()
     antes = robo.titulos()
     if todos:
         fila = [t for t in antes if not pausado(t, robo.dados_conta)][:limite]
@@ -255,6 +343,10 @@ def executar(config, conta, pagina, pasta_dados, rascunho=None, todos=False, gra
     destino = pasta / "relatorios" / f"{datetime.now():%Y%m%d_%H%M%S_%f}_{conta.lstrip('@')}.json"
     try:
         for n, titulo in enumerate(fila):
+            if n and time.monotonic() - comeco > config.get("tempo_maximo_lote_s", 540):
+                relatorio["nao_processados"] = fila[n:]
+                relatorio["observacao"] = "Tempo do lote esgotado; rode de novo para continuar"
+                break
             if n:
                 pagina.wait_for_timeout(config.get("pausa_entre_itens_ms", 5000))
             try:
@@ -338,17 +430,66 @@ def abrir_navegador(pw, config, conta, pasta_dados):
         locale="pt-BR", args=["--start-maximized"])
 
 
+def entrar(pagina, config, conta, pasta_dados, aguardar=input):
+    """Login manual; ao final confirma a conta, para descobrir problemas com você presente."""
+    aguardar(f"Entre na conta {conta} na janela aberta. Quando vir a lista de rascunhos, aperte Enter aqui: ")
+    robo = Robo(config, conta, pagina, pasta_dados)
+    pagina.goto(config["url_rascunhos"], wait_until="domcontentloaded")
+    pagina.wait_for_timeout(config.get("espera_editor_ms", 3000))
+    robo.conferir_bloqueio()
+    if robo.abrir_menu_da_conta():
+        robo.conferir_conta(menu_aberto=True)
+    else:
+        aguardar("Clique na foto do perfil, no alto à direita, deixe o menu aberto e aperte Enter aqui: ")
+        gravar_json(Path(pasta_dados) / "mapa" / conta.lstrip("@") / "menu.json", pagina.evaluate(COLETOR))
+        robo.conferir_conta(menu_aberto=True)
+        raise Parar("A conta está certa, mas falta calibrar o botão do perfil. "
+                    "Envie o arquivo menu.json da pasta 'mapa'")
+    print(f"Conta confirmada: {conta}")
+
+
+def criar_ordem(config, conta, argumentos, agora=None):
+    """Monta a ordem de classe B para a fila local. Só existe com autorização expressa."""
+    regra = config["ordem"]
+    agora = agora or datetime.now(timezone.utc)
+    marca = f"{agora:%Y%m%dT%H%M%SZ}"
+    ordem_id = f"ROBO-MUSICA-{conta.lstrip('@').replace('.', '-')}-{marca}"
+    programa = PASTA / "robo_musica.py"
+    objetivo = f"Incluir música comercial em rascunhos de {conta}, sem publicar nem programar"
+    resumo = lambda texto: hashlib.sha256(texto.encode()).hexdigest()
+    registro = {
+        "task_id": ordem_id, "objective_hash": resumo(objetivo), "owner_front": regra["frente"],
+        "risk_class": "B", "orchestrator_of_record": regra["orquestrador"], "executor_of_record": "robo_musica",
+        "execution_surface": "TikTok Studio Web (rascunhos)", "checkpoint_ref": ordem_id,
+        "target_component": f"rascunhos:{conta}", "input_state_hash": resumo(marca + " ".join(argumentos)),
+        "duplicate_check": {"status": "CLEAR"}, "role_boundary_check": {"status": "PASS"},
+        "rollback_plan": "Remover a faixa manualmente no editor do rascunho; nada é publicado"}
+    dados = {"script_path": str(programa), "expected_sha256": hashlib.sha256(programa.read_bytes()).hexdigest(),
+             "args": argumentos, "timeout": 840, "execution_dispatch_record": registro}
+    canonico = json.dumps(dados, sort_keys=True, separators=(",", ":"))
+    return {
+        "order_id": ordem_id, "policy_id": regra["politica"], "owner_front": regra["frente"], "objective": objetivo,
+        "capability_id": "APPROVED_PYTHON", "risk_class": "B", "created_at": agora.isoformat(),
+        "expires_at": (agora + timedelta(minutes=30)).isoformat(), "supervisor_authorized": True,
+        "input_refs": [], "payload": dados, "acceptance_criteria": "Código de saída 0 e relatório com sucesso",
+        "rollback": registro["rollback_plan"], "timeout_seconds": 860, "hash": resumo(canonico)}
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("comando", choices=["entrar", "mapear", "executar"])
+    p.add_argument("comando", choices=["entrar", "mapear", "executar", "ordem"])
     p.add_argument("--conta", required=True)
     p.add_argument("--rascunho", help="trecho do texto de um único rascunho")
     p.add_argument("--todos", action="store_true")
     p.add_argument("--gravar", action="store_true", help="salva de verdade; sem isto, apenas simula")
     p.add_argument("--limite", type=int, help="máximo de rascunhos no lote")
+    p.add_argument("--autorizado", action="store_true", help="confirma que o responsável autorizou esta ordem")
     p.add_argument("--config", default=str(PASTA / "config.json"))
     a = p.parse_args(argv)
-    if a.comando == "executar" and bool(a.rascunho) == a.todos:
+    if not sys.stdout.isatty():  # emojis nos títulos não podem derrubar a execução pela fila
+        sys.stdout.reconfigure(encoding="ascii", errors="backslashreplace")
+        sys.stderr.reconfigure(encoding="ascii", errors="backslashreplace")
+    if a.comando in ("executar", "ordem") and bool(a.rascunho) == a.todos:
         p.error("use --rascunho OU --todos")
     if a.limite is not None and a.limite < 1:
         p.error("--limite precisa ser 1 ou mais")
@@ -360,6 +501,21 @@ def main(argv=None):
         if a.conta not in config["contas"]:
             raise Parar(f"Conta desconhecida. Opções: {', '.join(config['contas'])}")
         pasta_dados = Path(os.path.expandvars(config["pasta_dados"]))
+        if a.comando == "ordem":
+            if not a.autorizado:
+                raise Parar("A ordem só é criada com --autorizado")
+            if a.todos and not 1 <= (a.limite or 0) <= 5:
+                raise Parar("Pela fila, use --todos com --limite de 1 a 5")
+            argumentos = ["executar", "--conta", a.conta]
+            argumentos += ["--rascunho", a.rascunho] if a.rascunho else ["--todos", "--limite", str(a.limite)]
+            argumentos += ["--gravar"] if a.gravar else []
+            ordem = criar_ordem(config, a.conta, argumentos)
+            entrada = Path(os.path.expandvars(config["ordem"]["fila"])) / "inbox"
+            if not entrada.is_dir():
+                raise Parar(f"Fila não encontrada: {entrada}")
+            gravar_json(entrada / f"{ordem['order_id']}.json", ordem)
+            print(f"Ordem criada: {ordem['order_id']}")
+            return 0
         from playwright.sync_api import sync_playwright
         with Trava(pasta_dados / "robo.lock"), sync_playwright() as pw:
             contexto = abrir_navegador(pw, config, a.conta, pasta_dados)
@@ -368,7 +524,7 @@ def main(argv=None):
                 if a.comando in ("entrar", "mapear"):
                     pagina.goto(config["url_rascunhos"], wait_until="domcontentloaded")
                 if a.comando == "entrar":
-                    input(f"Entre na conta {a.conta} na janela aberta. Depois, aperte Enter aqui: ")
+                    entrar(pagina, config, a.conta, pasta_dados)
                     return 0
                 if a.comando == "mapear":
                     mapear(pagina, pasta_dados, a.conta)

@@ -1,0 +1,19 @@
+{
+  "ordem_id": "ABU-EXEMPLO-0001",
+  "tipo": "INCLUSAO",
+  "modo": "PILOTO",
+  "gravar": true,
+  "conta": "@sua_conta",
+  "slot": "2027-01-03T18:00",
+  "sku": "061",
+  "versao": "",
+  "produto": "Nome igual ao campo PRODUTO da ficha",
+  "pasta": "G:\\Meu Drive\\...\\SLOT_06_18h00_SKU_061_EXEMPLO",
+  "elegibilidade": {
+    "g0_liberado": true,
+    "estoque_ok": true,
+    "aprovado_por": "quem aprovou",
+    "aprovado_em": "2027-01-02T10:00",
+    "fonte": "inventário oficial"
+  }
+}

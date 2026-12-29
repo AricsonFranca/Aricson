@@ -9,6 +9,9 @@ Comandos:
   entrar    abre o navegador do robô para o login manual
   mapear    registra os elementos da tela para calibrar o config.json
   executar  processa um rascunho (--rascunho) ou todos (--todos)
+  conferir  confere uma ordem e a pasta do slot, sem abrir o navegador nem gravar nada
+  liberar   libera uma trava (--conta --tipo) ou conclui uma ordem interrompida (--ordem-id --existe); só o titular
+  versao    mostra o código que identifica exatamente este pacote
   ordem     DESATIVADO até o orquestrador fornecer a autorização e o registro da ordem
 
 Sem --gravar, "executar" apenas simula: faz tudo e cancela no final.
@@ -28,7 +31,9 @@ PASTA = Path(__file__).resolve().parent
 A_CALIBRAR = "A_CALIBRAR"
 # Última barreira: o robô se recusa a clicar em qualquer elemento com estes textos.
 PROIBIDO = re.compile(r"publicar|programar|agendar|\bpost\b|schedule|excluir|apagar|delete"
-                      r"|vincular|adicionar produto|autoriza", re.I)
+                      r"|vincular|adicionar\s+(produto|link)|autoriza|descartar|discard|substituir|replace", re.I)
+# O botão final muda de nome (Publicar/Programar/Agendar); por isso também é barrado pelo código da tela.
+BOTAO_FINAL = '[data-e2e="post_video_button"]'
 SINAIS_DE_BLOQUEIO = re.compile(r"captcha|verifique para continuar|verify to continue"
                                 r"|arraste o controle|drag the slider", re.I)
 
@@ -107,6 +112,8 @@ class Robo:
             elemento.inner_text(), elemento.get_attribute("aria-label"), elemento.get_attribute("title")]))
         if PROIBIDO.search(texto):
             raise Parar(f"Clique proibido bloqueado: {texto.strip()[:80]!r}")
+        if elemento.evaluate("(e, s) => !!e.closest(s) || !!e.querySelector(s)", BOTAO_FINAL):
+            raise Parar("Clique proibido bloqueado: botão final de publicação")
         elemento.click()
 
     def unico(self, nome, dentro=None):
@@ -459,6 +466,31 @@ def entrar(pagina, config, conta, pasta_dados, aguardar=input):
     print(f"Conta confirmada: {conta}")
 
 
+def pacote_sha256(pasta=PASTA, config=None):
+    """Identifica programa e configuração juntos: mudou um byte de qualquer um, muda o código."""
+    resumo = hashlib.sha256()
+    programas = {a.relative_to(pasta).as_posix(): a for a in Path(pasta).rglob("*.py")}  # subpasta também é carregada
+    for nome, arquivo in [*sorted(programas.items()), ("config", Path(config or Path(pasta) / "config.json"))]:
+        resumo.update(f"{nome}\0{hashlib.sha256(arquivo.read_bytes()).hexdigest()}\n".encode())
+    return resumo.hexdigest()
+
+
+def conferir(config, pasta_dados, arquivo, sha=None):
+    """Ensaio sem tela: diz se o item seguiria e mostra o que seria escrito."""
+    import preparo
+    try:
+        ordem = preparo.ler_ordem(arquivo, sha)
+        plano = preparo.preparar(ordem, config)
+        preparo.Diario(pasta_dados).conferir(plano)
+        plano["disco_livre_gib"] = preparo.conferir_disco(
+            Path(pasta_dados).anchor or "/", config["regras"].get("disco_minimo_gib", 10))
+        return {"situacao": "PRONTO", **plano}
+    except preparo.Recusa as recusa:
+        return {"situacao": recusa.codigo, "motivos": recusa.motivos, "parada_geral": recusa.parada}
+    except Exception as erro:  # a fila precisa sempre de uma resposta legível
+        return {"situacao": "ERRO", "motivos": [f"{type(erro).__name__}: {erro}"], "parada_geral": False}
+
+
 def criar_ordem(config, conta, argumentos, agora=None):
     """Monta a ordem de classe B para a fila local. Só existe com autorização expressa."""
     regra = config["ordem"]
@@ -488,8 +520,15 @@ def criar_ordem(config, conta, argumentos, agora=None):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("comando", choices=["entrar", "mapear", "executar", "ordem"])
-    p.add_argument("--conta", required=True)
+    p.add_argument("comando", choices=["entrar", "mapear", "executar", "conferir", "liberar", "versao", "ordem"])
+    p.add_argument("--conta")
+    p.add_argument("--arquivo", help="arquivo JSON da ordem do item (conferir)")
+    p.add_argument("--arquivo-sha256", help="código da ordem autorizada; recusa se o arquivo mudou")
+    p.add_argument("--pacote-sha256", help="código do pacote aprovado; recusa se o programa ou a configuração mudou")
+    p.add_argument("--tipo", choices=["INCLUSAO", "REVISAO"], help="fluxo da trava (liberar)")
+    p.add_argument("--ordem-id", help="ordem que ficou sem conclusão (liberar)")
+    p.add_argument("--existe", choices=["sim", "nao"], help="o rascunho dessa ordem existe no TikTok? (liberar)")
+    p.add_argument("--motivo", help="o que foi conferido antes de liberar")
     p.add_argument("--rascunho", help="trecho do texto de um único rascunho")
     p.add_argument("--todos", action="store_true")
     p.add_argument("--gravar", action="store_true", help="salva de verdade; sem isto, apenas simula")
@@ -506,12 +545,39 @@ def main(argv=None):
         p.error("--limite precisa ser 1 ou mais")
 
     try:
-        config = ler_json(a.config)
+        try:
+            config = ler_json(a.config)
+        except ValueError:
+            raise Parar(f"Configuração ilegível: {a.config}")
         if not config:
             raise Parar(f"Configuração não encontrada: {a.config}")
+        if a.pacote_sha256 is not None and pacote_sha256(config=a.config) != a.pacote_sha256.lower():
+            raise Parar("O programa ou a configuração mudou depois da aprovação")
+        if a.comando == "versao":
+            print(pacote_sha256(config=a.config))
+            return 0
+        pasta_dados = Path(os.path.expandvars(config["pasta_dados"]))
+        if not pasta_dados.is_absolute():  # sem isto, travas e registros seriam procurados no lugar errado
+            raise Parar(f"Pasta de dados inválida: {pasta_dados}")
+        if a.comando == "conferir":
+            if not a.arquivo or not Path(a.arquivo).is_file():
+                raise Parar(f"Arquivo da ordem não encontrado: {a.arquivo}")
+            resultado = conferir(config, pasta_dados, a.arquivo, a.arquivo_sha256)
+            print(json.dumps(resultado, ensure_ascii=not sys.stdout.isatty(), indent=2))
+            return 0 if resultado["situacao"] == "PRONTO" else 2 if resultado["parada_geral"] else 1
+        if a.comando == "liberar":
+            import preparo
+            diario = preparo.Diario(pasta_dados)
+            if not a.motivo or not ((a.ordem_id and a.existe) or (a.conta in config["contas"] and a.tipo)):
+                raise Parar("Informe --motivo e: --conta e --tipo (trava) ou --ordem-id e --existe (ordem interrompida)")
+            feito = (diario.concluir(a.ordem_id, a.existe == "sim", a.motivo) if a.ordem_id
+                     else diario.liberar(a.conta, a.tipo, a.motivo))
+            if not feito:
+                raise Parar("Não encontrei trava ou ordem interrompida com esses dados")
+            print("Liberado")
+            return 0
         if a.conta not in config["contas"]:
             raise Parar(f"Conta desconhecida. Opções: {', '.join(config['contas'])}")
-        pasta_dados = Path(os.path.expandvars(config["pasta_dados"]))
         if a.comando == "ordem":
             # Desativado: a ordem não pode atestar sozinha autorização e verificações.
             # A autorização, o registro e o hash aprovado do programa virão do orquestrador.
@@ -547,7 +613,7 @@ def main(argv=None):
                 relatorio = executar(config, a.conta, pagina, pasta_dados, a.rascunho, a.todos, a.gravar, a.limite)
             finally:
                 contexto.close()
-        print(json.dumps(relatorio, ensure_ascii=False, indent=2))
+        print(json.dumps(relatorio, ensure_ascii=not sys.stdout.isatty(), indent=2))
         return 0 if relatorio["sucesso"] else 1
     except Parar as erro:
         print(f"PARADO: {erro}", file=sys.stderr)

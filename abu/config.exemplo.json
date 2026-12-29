@@ -39,7 +39,8 @@
     "campo_db": "input.PropSettingInput__input[maxlength=\"3\"]",
     "botao_salvar_editor": ".clip-forge-editor-header-right button.Button__root--type-primary:has-text(\"Salvar\")",
     "botao_cancelar": ".clip-forge-editor-header-right button.Button__root--type-neutral:has-text(\"Cancelar\")",
-    "botao_salvar_rascunho": "button[data-e2e=\"save_draft_button\"][aria-disabled=\"false\"]"
+    "botao_salvar_rascunho": "button[data-e2e=\"save_draft_button\"][aria-disabled=\"false\"]",
+    "aba_favoritos": "button[role=\"tab\"][aria-controls=\"panel-favorites\"]"
   },
   "ordem": {
     "fila": "%LOCALAPPDATA%\\fila",
@@ -49,5 +50,53 @@
     "habilitada": false
   },
   "executor": "abu",
-  "decisoes_do_titular": {}
+  "decisoes_do_titular": {},
+  "regras": {
+    "antecedencia_minutos": 20,
+    "disco_minimo_gib": 10,
+    "hashtags_obrigatorias": [
+      {
+        "tag": "#TikTokShopVerao",
+        "de": "2026-12-22"
+      }
+    ],
+    "hashtags_vedadas": [
+      {
+        "tag": "#Achadinhos"
+      },
+      {
+        "tag": "#CasaPratica"
+      },
+      {
+        "tag": "#TikTokShopNatal"
+      },
+      {
+        "tag": "#TiktokshopBR1212"
+      },
+      {
+        "tag": "#TiktokshopBRBlackFriday"
+      }
+    ],
+    "frases_vedadas": [
+      "carrinho laranja",
+      "confira todos os detalhes no link abaixo",
+      "este é o produto",
+      "olha esse detalhe",
+      "vale a pena ver"
+    ],
+    "emojis_vedados": [
+      "🎄",
+      "🎅",
+      "🤶"
+    ],
+    "bloqueios": [
+      {
+        "motivo": "Exemplo",
+        "skus": [
+          "999"
+        ],
+        "produtos": []
+      }
+    ]
+  }
 }

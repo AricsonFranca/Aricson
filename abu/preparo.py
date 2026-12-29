@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import struct
+import time
 import unicodedata
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -48,7 +49,13 @@ def gravar_json(caminho, dados):
         json.dump(dados, arquivo, ensure_ascii=False, indent=2)
         arquivo.flush()
         os.fsync(arquivo.fileno())
-    os.replace(temporario, caminho)
+    for tentativa in range(12):
+        try:
+            return os.replace(temporario, caminho)
+        except PermissionError:  # no Windows, antivírus ou outra leitura podem segurar o arquivo por instantes
+            if tentativa == 11:
+                raise
+            time.sleep(0.3)
 
 
 def simples(texto):
@@ -410,6 +417,12 @@ def preparar(ordem, config, agora=None):
     elif ficha["modo"] is None and not ficha["grade_web"]:
         motivos.append("a ficha não diz que o item é da Grade Regular do Studio Web")
     motivos += conferir_bloqueios(sku, ficha["produto"], ordem, regras)
+    pausados = [p for p in config["contas"][ordem["conta"]].get("pausados", []) if so_letras(p) in so_letras(
+        montar_descricao((ordem.get("legenda_aprovada") or ficha)[
+            "texto" if ordem.get("legenda_aprovada") else "legenda"], ficha["hashtags"]))]
+    if pausados and (ordem["tipo"] == INCLUSAO or "descricao" in ordem["correcoes"]):
+        motivos.append(f"o texto contém o termo de um rascunho pausado {pausados}: o robô não poderia reabrir o próprio "
+                       "rascunho. Deixe o termo mais específico em 'pausados', no config.json")
     avisos += avisos_do_slot(ficha["data_slot"], hora_de_brasilia(ordem["slot"]))
     if motivos:
         raise Recusa("ELEGIBILIDADE_DIVERGENTE", motivos)

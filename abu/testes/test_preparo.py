@@ -9,10 +9,12 @@ import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
+from unittest import mock
 
 AQUI = Path(__file__).resolve().parent
 sys.path.insert(0, str(AQUI.parent))
 import abu  # noqa: E402
+import assistente  # noqa: E402
 import preparo as p  # noqa: E402
 
 AGORA = datetime(2027, 1, 3, 9, 0, tzinfo=p.BRASILIA)
@@ -285,6 +287,36 @@ class Preparo(unittest.TestCase):
         diario.conferir({**novo, "tipo": "REVISAO"})
         registro = diario.registros()[0]
         self.assertEqual((registro["contagem_antes"], len(registro["historico"])), (10, 2))
+
+    def test_assistente(self):
+        def responder(*respostas):
+            with mock.patch("builtins.input", side_effect=respostas), mock.patch("builtins.print"):
+                return assistente.montar(AGORA)
+        slot = "03/01/2027 18:00"
+        ordem = responder("9", "1", "nada", f'"{self.pasta}"', "amanhã", slot, "257251100003", "", "s", "S")
+        self.assertEqual((ordem["tipo"], ordem["gravar"], ordem["sku"], ordem["conta"]), ("REVISAO", False, "061", "@teste"))
+        self.assertEqual(p.preparar(ordem, self.cfg, AGORA)["descricao"], DESCRICAO)
+        ordem = responder("2", str(self.pasta), slot, "S", "S")
+        self.assertTrue(p.preparar(ordem, self.cfg, AGORA)["gravar"])
+        self.assertIsNone(responder("2", str(self.pasta), slot, "S", "N"))
+        with mock.patch("sys.stdin.isatty", return_value=False, create=True):
+            self.assertEqual(assistente.main(), 2)
+
+    def test_termo_pausado_no_proprio_texto(self):
+        self.cfg["contas"]["@teste"] = {"pausados": ["Cola que"]}
+        self.recusa("ELEGIBILIDADE_DIVERGENTE", "termo de um rascunho pausado")
+        self.preparar(tipo="REVISAO", draft_id="257269756420", correcoes=["musica"])
+
+    def test_pacote_ignora_testes(self):
+        for nome in ("a.py", "config.json"):
+            (self.raiz / nome).write_text("1")
+        antes = abu.pacote_sha256(self.raiz)
+        (self.raiz / "testes").mkdir()
+        (self.raiz / "testes" / "t.py").write_text("1")
+        self.assertEqual(abu.pacote_sha256(self.raiz), antes)
+        (self.raiz / "x").mkdir()
+        (self.raiz / "x" / "t.py").write_text("1")
+        self.assertNotEqual(abu.pacote_sha256(self.raiz), antes)
 
     def test_titular_conclui_ordem_interrompida(self):
         diario, plano = p.Diario(self.raiz), self.preparar()

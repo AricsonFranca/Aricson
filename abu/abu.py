@@ -28,7 +28,8 @@ PASTA = Path(__file__).resolve().parent
 def pacote_sha256(pasta=PASTA, config=None):
     """Identifica programa e configuração juntos: mudou um byte de qualquer um, muda o código."""
     resumo = hashlib.sha256()
-    programas = {a.relative_to(pasta).as_posix(): a for a in Path(pasta).rglob("*.py")}  # subpasta também é carregada
+    programas = {a.relative_to(pasta).as_posix(): a for a in Path(pasta).rglob("*.py")  # subpasta também é carregada
+                 if a.relative_to(pasta).parts[0] != "testes"}  # os testes não são instalados
     for nome, arquivo in [*sorted(programas.items()), ("config", Path(config or Path(pasta) / "config.json"))]:
         resumo.update(f"{nome}\0{hashlib.sha256(arquivo.read_bytes()).hexdigest()}\n".encode())
     return resumo.hexdigest()
@@ -64,8 +65,11 @@ class Trava:
 def limpar_antigos(pasta, dias=7):
     limite = time.time() - dias * 86400
     for arquivo in [*Path(pasta).glob("*.png"), *Path(pasta).glob("*.json")]:
-        if arquivo.stat().st_mtime < limite:
-            arquivo.unlink()
+        try:
+            if arquivo.stat().st_mtime < limite:
+                arquivo.unlink()
+        except OSError:
+            pass  # em uso: fica para a próxima
 
 
 # --- conferência sem tela ---------------------------------------------------
@@ -97,12 +101,17 @@ def conferir(config, pasta_dados, arquivo, sha=None):
 class Execucao:
     """Um item, do começo ao fim. `etapa` diz onde parou; `codigos` e `pendencias` vão para o relatório."""
 
-    def __init__(self, config, plano, estudio, diario, pacote):
+    RESERVA = 240  # segundos guardados para salvar, reabrir e conferir
+
+    def __init__(self, config, plano, estudio, diario, pacote, comeco=None):
         self.cfg, self.plano, self.tela, self.diario = config, plano, estudio, diario
         self.arquivo_prova, self.pacote = Path(estudio.pasta) / "homologacao.json", pacote
         self.inclusao = plano["tipo"] == "INCLUSAO"
         self.momento = datetime.fromisoformat(plano["programar_para"]) if plano["programar_para"] else None
-        self.comeco = time.monotonic()
+        self.comeco = comeco or time.monotonic()
+        self.limite = self.comeco + config.get("tempo_maximo_s", 780)
+        estudio.prazo = self.limite - self.RESERVA
+        self.audio_antes = None
         self.etapa, self.salvou, self.iniciou = "início", False, False
         self.codigos, self.pendencias, self.evidencias, self.tempos = list(plano["estados"]), [], [], {}
         self.r = {"ordem_id": plano["ordem_id"], "tipo": plano["tipo"], "conta": plano["conta"], "sku": plano["sku"],
@@ -121,8 +130,17 @@ class Execucao:
             self.codigos.append(codigo)
         self.pendencias.append(texto)
 
+    def foto_capa(self, nome):
+        self.evidencias.append(self.tela.foto_capa(f"{self.plano['ordem_id']}_{nome}"))
+        return Path(self.evidencias[-1]).name
+
     def sobra(self):
-        return self.cfg.get("tempo_maximo_s", 780) - (time.monotonic() - self.comeco)
+        """Segundos até a hora de salvar, já descontada a reserva."""
+        return self.limite - self.RESERVA - time.monotonic()
+
+    def exigir_tempo(self, segundos):
+        if self.sobra() < segundos:
+            raise self.falha("Não há tempo para terminar com segurança; nada foi salvo")
 
     def pode(self, correcao):
         return self.inclusao or correcao in self.plano["correcoes"]
@@ -166,19 +184,27 @@ class Execucao:
             raise Recusa("RECONCILIACAO_NECESSARIA", "já existe um rascunho com este texto; use uma ordem de REVISAO")
         self.em("duplicidade")
         slot = self.momento or datetime.fromisoformat(self.plano["slot"])
-        for titulo, quando in self.tela.publicacoes(datetime.now(BRASILIA)):
+        publicadas, completa = self.tela.publicacoes(datetime.now(BRASILIA))
+        self.r["publicacoes_lidas"] = len(publicadas)
+        if not completa:
+            self.r["avisos"].append(f"a busca de duplicidade leu só {len(publicadas)} publicações, menos de 14 dias")
+        for titulo, quando in publicadas:
             if t.mesmo_texto(titulo, texto):
                 raise Recusa("RECONCILIACAO_NECESSARIA", f"já existe publicação ou agendamento com este texto ({quando})")
-            if t.repetido_em_48h(titulo, quando, self.plano["produto"], slot):
+            repetido = t.repetido_em_48h(titulo, quando, self.plano["produto"], slot)
+            if repetido == "parecido":
+                self.pendencia("CONFERIR_48H", f"produto parecido a menos de 48 h: {titulo[:80]!r} ({quando:%d/%m %Hh%M})")
+            if repetido == "igual":
                 raise Recusa("ELEGIBILIDADE_DIVERGENTE", f"mesmo produto a menos de 48 h nesta conta ({quando:%d/%m %Hh%M})")
 
     # --- escrita na tela
     def musica(self):
         """Abre Sons, inclui ou confere a faixa e fecha. Devolve True se mudou algo."""
-        tela, alvo = self.tela, (float(self.cfg["volume_musica_db"]), float(self.cfg["volume_original_db"]))
+        tela, alvo = self.tela, self.alvo()
         self.em("música")
         existe, mudou, faixa = tela.abrir_sons(), False, None
         self.r["musica"] = musica = {"origem": "preexistente" if existe else None}
+        antes = self.audio_antes = tela.ler_audio() if existe else {"original_db": tela.volume("clipe_video")}
         if not existe and self.pode("musica"):
             faixa, motivo = tela.favorita(self.plano["duracao_s"])
             if faixa:
@@ -189,15 +215,13 @@ class Execucao:
             else:
                 musica["motivo"] = motivo
         if faixa or self.pode("volume") and (existe or self.inclusao):
-            antes = tela.ler_audio() if existe else {"original_db": tela.volume("clipe_video")}
-            if existe and antes["musica_db"] != alvo[0]:
+            if existe and antes.get("musica_db") != alvo[0]:
                 tela.ajustar_volume("barra_musica", alvo[0])
                 mudou = True
             if antes["original_db"] != alvo[1]:
                 tela.ajustar_volume("clipe_video", alvo[1])
                 mudou = True
-        if existe:
-            musica.update(tela.ler_audio())
+        musica.update(tela.ler_audio() if existe else {"original_db": tela.volume("clipe_video")})
         self.foto("sons")
         tela.fechar_sons(salvar=mudou)
         return mudou
@@ -211,7 +235,7 @@ class Execucao:
             self.em("capa")
             tela.trocar_capa(plano["capa"])
             mudou = True
-        if self.pode("descricao") and (self.inclusao or "".join(antes["descricao"].split()) != "".join(plano["descricao"].split())):
+        if self.pode("descricao") and (self.inclusao or self.linhas(antes["descricao"]) != self.linhas(plano["descricao"])):
             self.em("descrição")
             tela.escrever_descricao(plano["descricao"])
             mudou = True
@@ -225,28 +249,42 @@ class Execucao:
         self.em("conferência após a música")
         if tela.descricao() != texto:
             raise self.falha("O editor de áudio alterou a Descrição")
-        if not tela.capa() or (self.pode("capa") and audio and tela.capa() != capa):
-            self.r["avisos"].append("a imagem da capa mudou de endereço depois da música; confira a foto")
+        if audio and capa.split("?")[0] != tela.estavel(tela.capa, tela.tempos["curto"]).split("?")[0]:
+            if self.pode("capa"):  # o editor de áudio pode ter descartado a capa: aplica mais uma vez
+                tela.trocar_capa(plano["capa"])
+                self.r["avisos"].append("a capa mudou depois da música e foi reaplicada")
+            else:
+                self.pendencia("CAPA_ALTERADA", "a imagem da capa mudou depois da música; confira a foto")
+        if not tela.capa() and (capa or self.inclusao):
+            raise self.falha("A capa sumiu depois da música")
+        self.foto_capa("capa")
         self.em("marcações")
         if self.pode("marcacoes"):
             mudou |= any(tela.ligado(n) != v for n, v in self.marcacoes().items())
             tela.marcar()
         if self.pode("horario"):
             self.em("horário")
-            self.reconferir_janela()
+            self.reconferir_janela(folga=5)  # para não vencer entre este ponto e a gravação
             if self.momento:
                 quero = ((self.momento.year, self.momento.month, self.momento.day), f"{self.momento:%H:%M}")
                 mudou |= tela.horario() != quero
                 tela.programar(self.momento)
-        if self.inclusao or audio or self.pode("verificacoes"):
+        if not plano["gravar"]:
+            self.r["avisos"].append("verificações não simuladas, para não gastar o limite diário")
+        elif self.inclusao or audio or self.pode("verificacoes"):
             self.em("verificações")
             if audio and not self.inclusao:
                 for nome in ("verificar_musica", "verificar_conteudo"):
                     tela.ligar(nome, False)  # áudio novo: o resultado antigo não vale mais
             mudou |= not all(tela.ligado(n) for n in ("verificar_musica", "verificar_conteudo"))
-            self.resultado_das_verificacoes(tela.verificar(self.sobra() - 180))
+            self.resultado_das_verificacoes(tela.verificar(max(1, self.sobra())))
         self.foto("formulario")
         return mudou
+
+    @staticmethod
+    def linhas(texto):
+        """Compara letra a letra; só os espaços no fim de cada linha não contam."""
+        return [linha.rstrip() for linha in texto.split("\n")]
 
     @staticmethod
     def marcacoes():
@@ -264,13 +302,33 @@ class Execucao:
             if resultado != "PASS":
                 self.pendencia(resultado, f"{nome}: {resultado} — {texto[:160]}")
 
-    def reconferir_janela(self):
+    def reconferir_janela(self, folga=0):
         import preparo
         if self.momento:
-            minimo = self.cfg["regras"].get("antecedencia_minutos", 20)
+            minimo = self.cfg["regras"].get("antecedencia_minutos", 20) + folga
             if (self.momento - datetime.now(preparo.BRASILIA)).total_seconds() < minimo * 60:
                 self.momento = None
                 self.pendencia("HORARIO_VENCIDO", "o horário venceu durante a execução")
+
+    def divergencias(self, estado, audio):
+        """O que está diferente do padrão e a ordem não mandou corrigir (ou não deu para corrigir)."""
+        plano = self.plano
+        if self.linhas(estado["descricao"]) != self.linhas(plano["descricao"]):
+            self.pendencia("DESCRICAO_DIFERENTE", "a Descrição não é a da ficha ou da substituição aprovada")
+        if self.momento and (estado["data"], estado["hora"]) != (
+                [self.momento.year, self.momento.month, self.momento.day], f"{self.momento:%H:%M}"):
+            self.pendencia("HORARIO_DIFERENTE", f"data e hora no rascunho: {estado['data']} {estado['hora']}")
+        erradas = [n for n, v in self.marcacoes().items() if estado[n] != v]
+        if erradas:
+            self.pendencia("MARCACOES_DIFERENTES", f"fora do padrão: {', '.join(erradas)}")
+        if "musica_db" not in audio:
+            self.pendencia("PENDENTE_MUSICA_HUMANA", self.r["musica"].get("motivo") or "sem música; a ordem não pediu para incluir")
+        elif (audio["musica_db"], audio["original_db"]) != self.alvo():
+            self.pendencia("PENDENTE_MUSICA_HUMANA", f"música com {audio['musica_db']:g} dB e original com "
+                                                     f"{audio['original_db']:g} dB; a ordem não pediu para ajustar")
+
+    def alvo(self):
+        return float(self.cfg["volume_musica_db"]), float(self.cfg["volume_original_db"])
 
     # --- depois de salvar
     def reencontrar(self, texto):
@@ -294,35 +352,50 @@ class Execucao:
                          f"depois de salvar: contagem {self.antes} -> {self.r['contagem_depois']}, rascunho {achado}", parada=True)
         self.r["draft_id"] = achado
         self.codigos.append("RASCUNHO_SALVO")
-        lido = self.r["estado_depois"] = self.tela.estado()
+        sem_cota = "LIMITE_10_DIA_ATINGIDO" in self.codigos
+
+        def diferencas():
+            lido = self.r["estado_depois"] = self.tela.estado()
+            return {n: {"esperado": v, "lido": lido[n]} for n, v in esperado.items()
+                    if lido[n] != v and not (sem_cota and n.startswith("verificar"))}
+        try:  # um campo pode aparecer com atraso: só é diferença se continuar diferente
+            self.tela.esperar(lambda: not diferencas(), self.tela.tempos["reler"], "")
+        except self.erro_de_item():
+            pass
+        diferentes, lido = diferencas(), self.r["estado_depois"]
         self.foto("reaberto")
-        diferentes = {n: {"esperado": v, "lido": lido[n]} for n, v in esperado.items() if lido[n] != v}
-        if {"data", "hora"} & set(diferentes):
-            self.pendencia("UI_NAO_PERSISTE_AGENDAMENTO", f"data e hora gravadas: {lido['data']} {lido['hora']}")
+        foto = self.foto_capa("capa_reaberta")
+        if {"data", "hora"} & set(diferentes) and not lido["data"]:
+            self.pendencia("UI_NAO_PERSISTE_AGENDAMENTO", "o rascunho voltou sem data e hora")
             diferentes = {n: v for n, v in diferentes.items() if n not in ("data", "hora")}
         self.em("reabertura: áudio")
-        existe = self.tela.abrir_sons()
-        musica = self.r["musica"]
-        alvo = (float(self.cfg["volume_musica_db"]), float(self.cfg["volume_original_db"]))
-        if existe:
-            lido = self.tela.ler_audio()
-            certo = (lido["musica_db"], lido["original_db"]) == alvo
-            musica["reaberto"] = lido
-            if certo and musica["origem"]:
+        musica, antes = self.r["musica"], self.r["musica"].get("barra")
+        audio = self.tela.ler_audio() if self.tela.abrir_sons() else {"original_db": self.tela.volume("clipe_video")}
+        musica["reaberto"] = audio
+        ajustado = musica["origem"] == "Favoritos" or self.pode("volume")
+        if antes is not None and audio.get("barra") != antes or antes is None and "barra" in audio:
+            diferentes["musica"] = {"esperado": antes, "lido": audio.get("barra")}
+        elif (audio.get("musica_db"), audio["original_db"]) != (musica.get("musica_db"), musica["original_db"]) or (
+                ajustado and "barra" in audio and (audio["musica_db"], audio["original_db"]) != self.alvo()):
+            diferentes["volume"] = {"esperado": musica.get("musica_db"), "lido": audio}
+        elif "barra" in audio and (audio["musica_db"], audio["original_db"]) == self.alvo():
+            if audio["barra"]:
                 self.codigos.append("MUSICA_VALIDADA")
-            elif musica["origem"] == "Favoritos":
-                diferentes["volume"] = {"esperado": alvo, "lido": lido}
             else:
-                self.pendencia("PENDENTE_MUSICA_HUMANA", f"música existente com volumes {lido}; ajuste não autorizado")
-        elif musica["origem"]:
-            diferentes["musica"] = {"esperado": musica, "lido": None}
-        else:
-            self.pendencia("PENDENTE_MUSICA_HUMANA", musica.get("motivo") or "inclusão de música não autorizada na ordem")
+                self.pendencia("MUSICA_A_CONFERIR", "a tela não mostra o nome da faixa; confira a foto")
         self.foto("sons_reaberto")
         self.tela.fechar_sons(salvar=False)
         if diferentes:
             raise self.falha(f"O rascunho gravado não confere: {json.dumps(diferentes, ensure_ascii=False)}")
-        self.pendencias.append("capa: conferir na foto se corresponde à CAPA.png (comparação automática não homologada)")
+        if "UI_NAO_PERSISTE_AGENDAMENTO" in self.codigos:
+            lido = {**lido, "data": esperado["data"], "hora": esperado["hora"]}  # já relatado
+        self.divergencias(lido, audio)
+        self.pendencias.append(f"capa: conferir se a foto {foto} corresponde à CAPA.png")
+
+    @staticmethod
+    def erro_de_item():
+        from tela import FalhaNoItem
+        return FalhaNoItem
 
     def rodar(self):
         plano = self.plano
@@ -332,12 +405,14 @@ class Execucao:
         achado = self.inventario()
         self.diario.anotar(plano, "INTENCAO", contagem_antes=self.antes)
         self.iniciou = True
+        self.exigir_tempo(120)
         if self.inclusao:
             self.em("envio do vídeo")
             self.r["envio"] = self.tela.carregar_video(plano["video"])
         else:
             self.em("abertura do rascunho")
             aberto = self.tela.abrir_rascunho(*achado)
+            self.capa_antes = self.foto_capa("capa_antes")
             if aberto != plano["draft_id"]:
                 from preparo import Recusa
                 raise Recusa("RECONCILIACAO_NECESSARIA", f"o rascunho com este texto é o {aberto}, não o {plano['draft_id']}")
@@ -352,15 +427,23 @@ class Execucao:
         if not mudou:
             self.codigos.append("CONFERIDO_SEM_MUDANCA")
             self.r["draft_id"] = plano["draft_id"]
+            self.divergencias(esperado, self.r["musica"])
             return
+        tinha_data = self.pode("horario") and self.momento
         self.reconferir_janela()
+        if tinha_data and not self.momento:
+            raise self.falha("O horário venceu depois de preenchido; nada foi salvo")
+        self.exigir_tempo(0)
+        self.tela.prazo = self.limite
         self.em("gravação")
         self.foto("antes_de_salvar")
         self.diario.anotar(plano, "PRE_SALVAMENTO")
         self.salvou = True
         self.tela.salvar_rascunho()
         self.comprovar(esperado["descricao"], esperado)
-        if plano["modo"] == "PILOTO":
+        # O piloto só libera o lote se provou tudo o que o lote vai fazer.
+        if plano["modo"] == "PILOTO" and not {"UI_NAO_PERSISTE_AGENDAMENTO", "HORARIO_VENCIDO", "PENDENTE_MUSICA_HUMANA",
+                                              "MUSICA_A_CONFERIR"} & set(self.codigos):
             self.homologar()
 
     def provar_que_nada_mudou(self, titulo):
@@ -368,10 +451,12 @@ class Execucao:
         self.em("prova da simulação")
         if self.reencontrar(titulo) != self.plano["draft_id"] or self.tela.estado() != self.r["estado_antes"]:
             raise self.falha("A simulação alterou o rascunho")
-        musicas = self.tela.abrir_sons()
+        audio = self.tela.ler_audio() if self.tela.abrir_sons() else {"original_db": self.tela.volume("clipe_video")}
         self.tela.fechar_sons(salvar=False)
-        if musicas and self.r["musica"]["origem"] != "preexistente":
-            raise self.falha("A simulação alterou o rascunho: a música ficou salva")
+        if audio != self.audio_antes:
+            raise self.falha(f"A simulação alterou o rascunho: o áudio era {self.audio_antes} e ficou {audio}")
+        self.pendencias.append(f"capa: conferir se a foto {self.foto_capa('capa_depois')} é a mesma de antes do ensaio "
+                               f"({self.capa_antes})")
         self.codigos.append("SIMULADO_OK")
 
     def executar(self):
@@ -382,6 +467,7 @@ class Execucao:
         try:
             self.rodar()
         except Exception as erro:
+            self.tela.prazo = self.limite
             recusa = isinstance(erro, preparo.Recusa)
             saida = 2 if isinstance(erro, t.Parar) or (recusa and erro.parada) else 1
             self.codigos.append(erro.codigo if recusa else "ERRO")
@@ -396,20 +482,28 @@ class Execucao:
                 if aberta and "RECONCILIACAO_NECESSARIA" not in self.codigos:
                     self.codigos.append("RECONCILIACAO_NECESSARIA")
                 if self.inclusao or self.plano["modo"] == "PILOTO" or aberta:
-                    self.diario.travar(self.plano["conta"], self.plano["tipo"],
-                                       f"{self.plano['ordem_id']} parou em '{self.etapa}': {self.r['erro']['motivo'][:200]}")
                     saida = 2
+                    self.registrar(self.diario.travar, self.plano["conta"], self.plano["tipo"],
+                                   f"{self.plano['ordem_id']} parou em '{self.etapa}': {self.r['erro']['motivo'][:200]}")
         self.em("fim")
         self.r.update(codigos=self.codigos, pendencias=self.pendencias, evidencias=self.evidencias, tempos_s=self.tempos,
                       sucesso=not saida, so_do_titular=["vincular produto", "autorizar anúncio", "botão final Agendar/Publicar"],
                       fim=datetime.now(preparo.BRASILIA).isoformat(timespec="seconds"))
         if self.iniciou and not aberta:
-            self.diario.anotar(self.plano, "FECHAMENTO", codigos=self.codigos, relatorio=self.r)
+            self.registrar(self.diario.anotar, self.plano, "FECHAMENTO", codigos=self.codigos, relatorio=self.r)
         destino = Path(self.tela.pasta) / "relatorios" / f"{self.plano['ordem_id']}.json"
         if destino.exists():
             destino = destino.with_name(f"{self.plano['ordem_id']}_{datetime.now():%Y%m%d_%H%M%S}.json")
-        preparo.gravar_json(destino, self.r)
+        self.registrar(preparo.gravar_json, destino, self.r)
+        if self.r.get("sem_registro"):  # o disco recusou: a conta para, e o relatório sai pelo menos na resposta
+            saida, self.r["sucesso"] = 2, False
         return {**self.r, "arquivo": str(destino)}, saida
+
+    def registrar(self, gravar, *dados, **campos):
+        try:
+            gravar(*dados, **campos)
+        except Exception as erro:
+            self.r.setdefault("sem_registro", []).append(f"{type(erro).__name__}: {erro}")
 
     def nada_foi_criado(self):
         """Falhou antes de salvar: relê a lista. Só com a mesma contagem se afirma que nada foi criado."""
@@ -433,7 +527,7 @@ def abrir_navegador(pw, config, conta, pasta_dados):
     perfil.mkdir(parents=True, exist_ok=True)
     return pw.chromium.launch_persistent_context(
         str(perfil), channel=config["contas"][conta]["navegador"], headless=False, no_viewport=True,
-        locale="pt-BR", args=["--start-maximized"])
+        locale="pt-BR", chromium_sandbox=True, args=["--start-maximized"])
 
 
 def entrar(pagina, config, conta, pasta_dados, aguardar=input):
@@ -445,6 +539,7 @@ def entrar(pagina, config, conta, pasta_dados, aguardar=input):
 
 
 def main(argv=None):
+    comeco = time.monotonic()
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("comando", choices=["entrar", "conferir", "executar", "liberar", "versao"])
     p.add_argument("--conta")
@@ -518,9 +613,12 @@ def main(argv=None):
                         return 0
                     limpar_antigos(pasta_dados / "evidencias")
                     relatorio, saida = Execucao(config, plano, Estudio(config, conta, pagina, pasta_dados),
-                                                preparo.Diario(pasta_dados), pacote).executar()
+                                                preparo.Diario(pasta_dados), pacote, comeco).executar()
                 finally:
-                    contexto.close()
+                    try:
+                        contexto.close()
+                    except Exception:
+                        pass  # janela já fechada: o resultado do item não pode se perder por isso
         mostrar(relatorio)
         return saida
     except preparo.Recusa as recusa:
@@ -528,6 +626,9 @@ def main(argv=None):
         return 2 if recusa.parada else 1
     except Parar as erro:
         print(f"PARADO: {erro}", file=sys.stderr)
+        return 2
+    except Exception as erro:  # navegador que não abre, Drive fora do ar...: a fila precisa parar e saber por quê
+        mostrar({"situacao": "ERRO", "motivos": [f"{type(erro).__name__}: {str(erro)[:600]}"], "parada_geral": True})
         return 2
 
 

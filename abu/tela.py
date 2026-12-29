@@ -9,11 +9,13 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from preparo import BRASILIA, Recusa, simples, so_letras
+from preparo import BRASILIA, PALAVRAS_COMUNS, Recusa, simples, so_letras
 
 # Última barreira: o robô se recusa a clicar em qualquer elemento com estes textos.
 PROIBIDO = re.compile(r"publicar|programar|agendar|\bpost\b|schedule|excluir|apagar|delete"
-                      r"|vincular|adicionar\s+(produto|link)|autoriza|descartar|discard|substituir|replace", re.I)
+                      r"|vincular|adicionar\s+(produto|link)|autoriza|descartar|discard|substituir|replace|favoritar", re.I)
+# Botões cujo texto inteiro é este ("Continuar editando?", sair, "+ Adicionar" produto...).
+ROTULO_PROIBIDO = re.compile(r"\W*(continuar|sair|adicionar|duplicar|remover)\W*", re.I)
 # O botão final muda de nome (Publicar/Programar/Agendar); por isso também é barrado pelo código da tela.
 BOTAO_FINAL = '[data-e2e="post_video_button"]'
 SINAIS_DE_BLOQUEIO = re.compile(r"captcha|verifique para continuar|verify to continue"
@@ -84,14 +86,15 @@ def classificar(texto):
     t = simples(texto)
     if "nenhum problema encontrado" in t:
         return PASS
-    if re.search(r"em andamento|verificando|aguarde|levar[a]? (cerca|ate|alguns)", t):
+    if re.search(r"em andamento|verificando|aguarde|levara? (cerca|ate|alguns)|verificaremos|analisaremos|possive(l|is)"
+                 r"|se houver|se (for|forem) ", t):  # andamento ou texto explicativo, não um resultado
         return None
     if "limite" in t and re.search(r"atingi|exced|esgot|alcanc", t):
         return LIMITE
     if re.search(r"deu errado|tente (de novo|novamente)|tentar (de novo|novamente)", t):
         return ERRO_VERIF
-    if re.search(r"problemas? (encontrad|detectad|identificad)|violac|direitos autorais (detectad|encontrad)"
-                 r"|sera silenciad|restri[ct]", t):
+    if re.search(r"(problemas?|viola\w+|direitos autorais) (de [\w ]{3,30} )?(foi |foram )?(encontrad|detectad|identificad)"
+                 r"|(encontramos|detectamos|identificamos) |sera (silenciad|restrit|removid)|(foi|esta) (silenciad|restrit)", t):
         return PROBLEMA
     return None
 
@@ -184,7 +187,8 @@ class Estudio:
         self.sel = config["seletores"]
         self.pasta = Path(pasta_dados)
         self.tempos = {"tela": 30, "curto": 5, "pausa": 1.5, "upload": 420, "processar": 150, "verificar": 240,
-                       "favoritos": 12, **config.get("tempos_s", {})}
+                       "favoritos": 12, "rolar": 8, "reler": 10, **config.get("tempos_s", {})}
+        self.prazo = float("inf")  # Execucao define: nenhuma espera passa do tempo total da execução
         self.conta_conferida = False
         pagina.set_default_timeout(self.tempos["tela"] * 1000)
 
@@ -194,23 +198,42 @@ class Estudio:
 
     def esperar(self, condicao, segundos, motivo):
         """Repete a leitura até dar verdadeiro e devolve o valor lido."""
-        fim = time.monotonic() + segundos
+        fim = min(time.monotonic() + segundos, self.prazo)
         while True:
             valor = condicao()
             if valor:
                 return valor
             if time.monotonic() > fim:
-                raise FalhaNoItem(motivo)
+                raise FalhaNoItem(motivo + (" (tempo total da execução esgotado)" if fim == self.prazo else ""))
             self.pagina.wait_for_timeout(200)
 
-    def clicar(self, elemento):
-        texto = " ".join(filter(None, [
-            elemento.inner_text(), elemento.get_attribute("aria-label"), elemento.get_attribute("title")]))
-        if PROIBIDO.search(texto):
+    def estavel(self, ler, segundos):
+        """Lê até obter duas vezes seguidas o mesmo valor não vazio; no fim do tempo, devolve o último."""
+        fim, antes = time.monotonic() + segundos, None
+        while True:
+            valor = ler()
+            if valor and valor == antes or time.monotonic() > fim:
+                return valor
+            antes = valor
+            self.pausa()
+
+    def clicar(self, elemento, conteudo=False):
+        """conteudo=True: o alvo é o campo de texto ou um clipe, cujo texto é livre (legenda, nome da música)."""
+        rotulo = elemento.inner_text()
+        texto = " ".join(filter(None, [rotulo, elemento.get_attribute("aria-label"), elemento.get_attribute("title")]))
+        if not conteudo and (PROIBIDO.search(texto) or ROTULO_PROIBIDO.fullmatch(rotulo)):
             raise Parar(f"Clique proibido bloqueado: {texto.strip()[:80]!r}")
         if elemento.evaluate("(e, s) => !!e.closest(s) || !!e.querySelector(s)", BOTAO_FINAL):
             raise Parar("Clique proibido bloqueado: botão final de publicação")
-        elemento.click()
+        try:
+            elemento.click()
+        except Exception:
+            self.conferir_tela()
+            por_cima = elemento.evaluate("""e => { const r = e.getBoundingClientRect(),
+                c = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+                return c && !e.contains(c) ? (c.innerText || c.className || c.tagName) : ''; }""")
+            raise FalhaNoItem(f"Não consegui clicar em {texto.strip()[:60]!r}" + (
+                f": está coberto por {str(por_cima)[:120]!r}. Se for um aviso, rode 'entrar' e feche-o" if por_cima else ""))
 
     def todos(self, nome):
         return self.pagina.locator(self.sel[nome])
@@ -247,6 +270,19 @@ class Estudio:
         destino = self.pasta / "evidencias" / f"{datetime.now():%Y%m%d_%H%M%S_%f}_{limpo}.png"
         destino.parent.mkdir(parents=True, exist_ok=True)
         self.pagina.screenshot(path=str(destino))
+        return str(destino)
+
+    def foto_capa(self, nome):
+        """Só a capa, já carregada: as fotos da tela inteira não a mostram, porque a página está rolada."""
+        area = self.unico("area_capa")
+        carregada = "e => { const i = e.querySelector('img'); return !i || i.complete && i.naturalWidth > 0; }"
+        try:
+            self.esperar(lambda: area.evaluate(carregada), self.tempos["curto"], "")
+        except FalhaNoItem:
+            pass  # a foto mostra o que houver
+        destino = self.pasta / "evidencias" / f"{datetime.now():%Y%m%d_%H%M%S_%f}_{re.sub(r'\W+', '_', nome)[:60]}.png"
+        destino.parent.mkdir(parents=True, exist_ok=True)
+        area.screenshot(path=str(destino))
         return str(destino)
 
     def retrato(self, nome):
@@ -288,12 +324,21 @@ class Estudio:
             raise Parar("O computador não está no horário de Brasília (GMT-3)")
 
     # --- listas -----------------------------------------------------------
-    def rolar_ate_o_fim(self, linhas, vezes):
+    def anunciado(self, aba):
+        """Número ao lado do nome da aba ('Rascunhos 18'). None se não aparece inteiro ('1,2 mil')."""
+        achado = re.search(aba + r"\D{0,3}(\d+)(?![\d.,KkMm])", self.pagina.locator("body").inner_text())
+        return int(achado[1]) if achado else None
+
+    def rolar(self, linhas, aba, vezes, basta=lambda: False):
+        """Rola até ter tudo o que a aba anuncia, até `basta`, ou até a lista parar de crescer."""
         for _ in range(vezes):
-            antes = linhas.count()
+            antes, total = linhas.count(), self.anunciado(aba)
+            if total is not None and antes >= total or basta():
+                return
             linhas.last.scroll_into_view_if_needed()
-            self.pausa()
-            if linhas.count() == antes:
+            try:
+                self.esperar(lambda: linhas.count() > antes, self.tempos["rolar"], "")
+            except FalhaNoItem:
                 return
 
     def rascunhos(self):
@@ -309,18 +354,18 @@ class Estudio:
         if not self.conta_conferida:
             self.conferir_conta()
             self.conta_conferida = True
-        self.rolar_ate_o_fim(linhas, 50)
+        self.rolar(linhas, "Rascunhos", 50)
         for _ in range(3):  # o número da aba pode demorar um pouco para se atualizar
             titulos = [linhas.nth(i).locator(self.sel["titulo_rascunho"]).first.inner_text().strip()
                        for i in range(linhas.count())]
-            anunciado = re.search(r"Rascunhos\D{0,3}(\d+)", self.pagina.locator("body").inner_text())
-            if not anunciado or int(anunciado[1]) == len(titulos):
+            anunciado = self.anunciado("Rascunhos")
+            if anunciado is None or anunciado == len(titulos):
                 return titulos
             self.pausa(2)
-        raise Parar(f"A tela anuncia {anunciado[1]} rascunhos, mas só consegui ler {len(titulos)}")
+        raise Parar(f"A tela anuncia {anunciado} rascunhos, mas só consegui ler {len(titulos)}")
 
     def publicacoes(self, agora):
-        """Títulos e datas das publicações mais recentes e agendadas."""
+        """Títulos e datas das publicações dos últimos 14 dias e agendadas; e se a leitura chegou até lá."""
         self.pagina.goto(self.cfg["url_publicacoes"], wait_until="domcontentloaded")
         linhas = self.todos("linha_publicacao")
         try:
@@ -328,9 +373,14 @@ class Estudio:
         except Exception:
             self.conferir_tela()
             raise FalhaNoItem("A lista de publicações não apareceu; não dá para descartar duplicidade")
-        self.rolar_ate_o_fim(linhas, self.cfg.get("paginas_de_publicacoes", 4))
+
+        def alcancou():
+            data = data_da_publicacao(linhas.last.inner_text(), agora)
+            return data and data < agora - timedelta(days=14)
+        self.rolar(linhas, "Publicações", self.cfg.get("paginas_de_publicacoes", 20), alcancou)
+        completa = alcancou() or self.anunciado("Publicações") == linhas.count()
         return [(linhas.nth(i).locator(self.sel["titulo_publicacao"]).first.inner_text(),
-                 data_da_publicacao(linhas.nth(i).inner_text(), agora)) for i in range(linhas.count())]
+                 data_da_publicacao(linhas.nth(i).inner_text(), agora)) for i in range(linhas.count())], bool(completa)
 
     def abrir_rascunho(self, posicao, titulo):
         """Abre pelo lápis e devolve o ID. A lista precisa ter acabado de ser lida por rascunhos()."""
@@ -342,6 +392,7 @@ class Estudio:
         self.clicar(self.unico("abrir_rascunho", linha))
         self.unico("descricao")
         self.detalhes_prontos()
+        self.estavel(self.descricao, self.tempos["curto"])  # os campos podem chegar depois da tela
         numeros = set(re.findall(r"(?<!\d)\d{11,13}(?!\d)", self.pagina.url))
         if len(numeros) != 1:
             raise FalhaNoItem(f"O endereço não mostra um único ID de rascunho: {sorted(numeros)}")
@@ -387,7 +438,7 @@ class Estudio:
 
     def escrever_descricao(self, texto):
         for tentativa in (1, 2):
-            self.clicar(self.unico("descricao"))
+            self.clicar(self.unico("descricao"), conteudo=True)
             self.pagina.keyboard.press("Control+A")
             self.pagina.keyboard.press("Backspace")
             self.pausa()
@@ -409,13 +460,17 @@ class Estudio:
         return self.unico("area_capa").evaluate(IMAGEM)
 
     def trocar_capa(self, caminho):
-        antes = self.capa()
+        # Primeiro espera a imagem automática assentar: ela não pode ser confundida com a capa enviada.
+        antes = self.estavel(self.capa, self.tempos["curto"])
         self.unico("area_capa").hover()
         self.clicar(self.unico("editar_capa"))
         botoes = self.todos("botoes_capa")
         botoes.first.wait_for(state="visible")
         previa = self.pagina.locator(self.sel["envio_capa"])
-        inicial = previa.first.evaluate(IMAGEM) if previa.count() else ""
+
+        def mostrada():
+            return previa.first.evaluate(IMAGEM) if previa.count() else ""
+        inicial = self.estavel(mostrada, self.tempos["curto"])
         entrada = self.pagina.locator('input[type="file"][accept*="image"], ' + self.sel["envio_capa"] + ' input[type="file"]')
         if entrada.count() == 1:
             entrada.set_input_files(caminho)
@@ -423,14 +478,13 @@ class Estudio:
             with self.pagina.expect_file_chooser(timeout=self.tempos["curto"] * 1000) as escolha:
                 self.clicar(self.unico("envio_capa"))
             escolha.value.set_files(caminho)
-        self.esperar(lambda: previa.count() and previa.first.evaluate(IMAGEM) not in ("", inicial),
-                     self.tempos["tela"], "A capa enviada não apareceu no editor")
-        self.pausa()
+        self.esperar(lambda: mostrada() not in ("", inicial), self.tempos["tela"], "A capa enviada não apareceu no editor")
+        self.estavel(mostrada, self.tempos["curto"])
         self.clicar(botoes.filter(has_text=re.compile(r"^\s*Salvar\s*$")))
         self.esperar(lambda: not botoes.count() or not botoes.first.is_visible(), self.tempos["tela"],
                      "O editor de capa não fechou")
-        return self.esperar(lambda: self.capa() not in ("", antes) and self.capa(), self.tempos["tela"],
-                            "A capa não mudou na tela Detalhes")
+        self.esperar(lambda: self.capa() not in ("", antes), self.tempos["tela"], "A capa não mudou na tela Detalhes")
+        self.detalhes_prontos()
 
     # --- formulário -------------------------------------------------------
     def chave(self, nome):
@@ -539,12 +593,22 @@ class Estudio:
     def verificar(self, prazo=None):
         """Liga as duas verificações e devolve {nome: (resultado, texto da tela)}."""
         fim = time.monotonic() + min(prazo or 1e9, self.tempos["verificar"])
-        repetida = set()
+        repetida, recusadas, suspeita = set(), {}, {}
         for nome in ("verificar_musica", "verificar_conteudo"):
-            self.ligar(nome, True)
+            try:
+                self.ligar(nome, True)
+            except FalhaNoItem:  # com a cota do dia esgotada, o botão pode se recusar a ligar
+                texto = self.textos_das_verificacoes()[nome]
+                if classificar(texto) != LIMITE:
+                    raise
+                recusadas[nome] = (LIMITE, texto)
         while True:
-            lidos = {n: (classificar(t), t) for n, t in self.textos_das_verificacoes().items()}
-            for n, (resultado, _) in lidos.items():
+            lidos = {n: (classificar(t), t) for n, t in self.textos_das_verificacoes().items()} | recusadas
+            for n, (resultado, texto) in lidos.items():
+                if resultado == PROBLEMA:  # só vale se a mesma mensagem continuar na tela
+                    desde = suspeita.setdefault((n, texto), time.monotonic())
+                    if time.monotonic() - desde < 2 * self.tempos["pausa"]:
+                        lidos[n] = (None, texto)
                 if resultado != ERRO_VERIF or n in repetida:
                     continue
                 repetida.add(n)  # no máximo uma nova tentativa por verificação
@@ -585,7 +649,7 @@ class Estudio:
         return primeira
 
     def volume(self, nome):
-        self.clicar(self.unico(nome))
+        self.clicar(self.unico(nome), conteudo=True)
         self.pausa()
         campo = self.unico("campo_db")
         texto = campo.input_value().replace("−", "-").replace(",", ".")
@@ -605,7 +669,7 @@ class Estudio:
             campo.press(tecla)
             self.pausa()
             if self.todos(outro).count():
-                self.clicar(self.unico(outro))  # sair e voltar: só assim a leitura prova que o valor ficou
+                self.clicar(self.unico(outro), conteudo=True)  # sair e voltar: só assim a leitura prova que o valor ficou
                 self.pausa()
         if self.volume(nome) != valor:
             raise FalhaNoItem(f"O volume não ficou em {valor:g} dB")
@@ -677,4 +741,12 @@ class Estudio:
 
 
 def repetido_em_48h(titulo, momento, produto, slot):
-    return momento and abs(momento - slot) < timedelta(hours=48) and so_letras(produto) in so_letras(titulo)
+    """'igual' se o texto traz o nome inteiro do produto; 'parecido' se traz o termo principal e mais um."""
+    if not momento or abs(momento - slot) >= timedelta(hours=48):
+        return None
+    if so_letras(produto) in so_letras(titulo):
+        return "igual"
+    termos = [x for x in re.findall(r"[a-z0-9]+", simples(produto)) if len(x) >= 3 and x not in PALAVRAS_COMUNS]
+    palavras = re.findall(r"[a-z0-9]+", simples(titulo))
+    achados = {x for x in termos if any(w.startswith(x.rstrip("s") or x) for w in palavras)}
+    return "parecido" if termos and termos[0] in achados and len(achados) >= 2 else None

@@ -10,3 +10,11 @@ __pycache__/
 abu/*.bat
 concluidos.json
 abu/ESPECIFICACAO.md
+abu/*.json
+!abu/config.exemplo.json
+!abu/ordem.exemplo.json
+*.bak
+travas/
+checkpoints/
+ordens/
+robo.lock

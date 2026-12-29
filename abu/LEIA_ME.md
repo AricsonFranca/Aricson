@@ -1,45 +1,54 @@
 # ABU — robô de inclusão de rascunhos do TikTok Studio Web
 
-Monta o rascunho completo a partir da pasta oficial do slot. Roda localmente, sem IA.
-Nunca publica, agenda, vincula produto ou autoriza anúncio.
+Monta o rascunho completo a partir da pasta oficial do slot, salva, reabre e confere. Roda localmente, sem IA.
+Nunca publica, agenda em definitivo, exclui, descarta, vincula produto ou autoriza anúncio.
 
-**Situação:** em construção, ainda não instalar.
+**Situação:** programado e testado em uma imitação da tela. Falta o teste acompanhado no TikTok Studio real.
+Quatro pontos não puderam ser mapeados e serão provados nesse teste: calendário, lista de horas, envio da capa
+e a tecla que aplica o volume. Se algum for diferente do previsto, o robô para antes de salvar e guarda a tela.
 
-- Pronto: a conferência do item antes de abrir o navegador (`conferir`).
-- Falta: envio do vídeo, capa, Descrição, formulário, verificações e música pela aba Favoritos.
-- O comando `executar` atual só inclui música, ainda pela aba Recente, e será substituído.
+## O que ele faz
 
-## Conferência do item
+1. Confere a ordem, a ficha, os arquivos, os bloqueios e o espaço em disco.
+2. Confirma a conta, conta os rascunhos e procura duplicidade em Rascunhos e Publicações.
+3. Envia o vídeo e a capa e escreve a Descrição.
+4. Inclui a primeira faixa da aba **Favoritos** que cubra o vídeo, a −40 dB, com o áudio original em 0 dB.
+   Sem faixa útil, salva sem música e avisa (`PENDENTE_MUSICA_HUMANA`).
+5. Marca divulgação, Conteúdo de marca e IA; deixa Sua marca e 18+ desligados; escolhe data e hora.
+   Horário vencido: salva sem data e avisa (`HORARIO_VENCIDO`).
+6. Aguarda as duas verificações, clica em **Salvar rascunho**, reabre e compara tudo.
 
-    python abu.py conferir --arquivo ordem.json [--arquivo-sha256 ...] [--pacote-sha256 ...]
+A revisão de um rascunho existente faz só o que estiver em `correcoes`.
 
-Lê a ordem (modelo em `ordem.exemplo.json`), a ficha, o vídeo, a capa e a auditoria da pasta. Não grava nada.
-Mostra `PRONTO` com o texto exato da Descrição, ou o motivo da recusa.
-
-- `versao` mostra o código do pacote (programa e configuração). Mudou algo, muda o código.
-- Bloqueios, hashtags vigentes e frases vedadas ficam em `regras`, no `config.json`.
-- A dispensa de um bloqueio vai na ordem, em `dispensas`: `sku`, `conta`, `lista` (o motivo da lista) e `registro`.
-- Depois de uma parada, só o titular libera, após conferir a tela:
-
-      python abu.py liberar --conta "@sua_conta" --tipo INCLUSAO --motivo "..."
-      python abu.py liberar --ordem-id ABU-0001 --existe sim --motivo "..."
-
-## Comandos atuais de música
+## Primeiro uso
 
     pip install playwright
-    copy config.exemplo.json config.json   (preencha contas, faixas e pausados)
-    python abu.py entrar   --conta "@sua_conta"
-    python abu.py executar --conta "@sua_conta" --rascunho "trecho do texto" [--gravar]
-    python abu.py executar --conta "@sua_conta" --todos --gravar --limite 5
+    copy config.exemplo.json config.json   (preencha contas, pausados e regras)
+    python abu.py entrar --conta "@sua_conta"
+    python assistente.py
 
-- Sem `--gravar`, apenas simula: cancela, reabre o rascunho e confirma que nada mudou.
-- A faixa é escolhida pelo ID e só com o filtro Uso comercial ativo, pois há faixas com o mesmo nome.
-- O lote exige um rascunho já validado na conta e para no primeiro erro.
-- `ordem` está desativado até o orquestrador fornecer a autorização e o registro.
-- `mapear` registra a estrutura da tela, se o TikTok mudar.
-- Saída: 0 = concluído, 1 = falha em rascunho, 2 = não pôde começar.
+O assistente pergunta a pasta do slot e o horário. Comece pelo ensaio em um rascunho que já existe: nada é salvo.
 
-Nunca envie ao Git o `config.json`, os `.bat` nem as pastas `perfis` (contém o login) e `mapa`.
+## Comandos
 
-Testes: `python testes/test_preparo.py` e `python testes/test_abu.py`
+    python abu.py conferir --arquivo ordem.json [--arquivo-sha256 ...] [--pacote-sha256 ...]
+    python abu.py executar --arquivo ordem.json [--arquivo-sha256 ...] [--pacote-sha256 ...]
+    python abu.py versao
+    python abu.py liberar --conta "@sua_conta" --tipo INCLUSAO --motivo "..."
+    python abu.py liberar --ordem-id ABU-0001 --existe sim --motivo "..."
+
+- `conferir` não abre o navegador: mostra `PRONTO` com o texto exato da Descrição, ou o motivo da recusa.
+- `executar` faz um item por vez. O modelo da ordem está em `ordem.exemplo.json`.
+- `modo: LOTE` exige um `PILOTO` gravado no mesmo dia, na mesma conta e com o mesmo pacote.
+- `versao` mostra o código do pacote (programa e configuração). Mudou algo, muda o código.
+- `liberar` é só do titular, depois de conferir a tela.
+- Bloqueios, hashtags vigentes e frases vedadas ficam em `regras`, no `config.json`.
+- A dispensa de um bloqueio vai na ordem, em `dispensas`: `sku`, `conta`, `lista` (o motivo da lista) e `registro`.
+- Saída: 0 = concluído, 1 = falha neste item, 2 = parar a conta.
+- Um relatório com sucesso ainda pode ter `pendencias`: leia-as. Os `codigos` dizem o que falta conferir.
+- Relatórios, imagens e travas ficam na `pasta_dados` do `config.json`.
+
+Nunca envie ao Git o `config.json`, as ordens, os `.bat` nem as pastas `perfis` (contém o login) e `evidencias`.
+
+Testes: `python -m unittest`, dentro da pasta `testes`
 (`ROBO_TESTE_CHROMIUM` aponta para outro Chromium, se necessário).

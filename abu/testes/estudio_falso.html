@@ -38,7 +38,7 @@ function receber(f){ if(F('envio')) return tela('<p>Falha ao enviar o vídeo</p>
   tela(`<p>${enviado} Enviando 40%</p>`); setTimeout(detalhes,150); }
 function abrir(i){ atual=i; d=structuredClone(E.itens[i]); history.replaceState(0,'','?draft='+d.id); detalhes(); }
 const chave = (n,classe='Switch__content') => `<div class="${classe}" role="switch" aria-checked="${!!d[n]}" onclick="trocar('${n}')"></div>`;
-function trocar(n){ d[n]=!d[n]; if(n==='divulgacao'&&!d[n]) d.sua=d.marca=false; if(n==='vm'||n==='vc') verificar(n); opcoes(); }
+function trocar(n){ if(F('sem_cota')&&!d[n]&&(n==='vm'||n==='vc')){ situacao[n]='O limite diário de verificações foi atingido.'; return opcoes(); } d[n]=!d[n]; if(n==='divulgacao'&&!d[n]) d.sua=d.marca=false; if(n==='vm'||n==='vc') verificar(n); opcoes(); }
 const situacao = {};
 function verificar(n){ clearTimeout(situacao['t'+n]); situacao[n]=''; if(!d[n]) return;
   situacao[n]='Verificando…'; situacao['t'+n]=setTimeout(()=>{ situacao['q'+n]=(situacao['q'+n]||0)+1;
@@ -55,6 +55,7 @@ function detalhes(processando){ const falta=processando||F('processando_sempre')
   <div id="opcoes"></div>
   <button data-e2e="save_draft_button" aria-disabled="${!!falta}" onclick="gravar()">Salvar rascunho</button>
   <button data-e2e="post_video_button" onclick="E.publicou=1;guardar()">${d.data?'Agendar':'Publicar'}</button>
+  ${F('coberta')?'<div style="position:fixed;inset:0;background:#0003">Conheça as novidades</div>':''}
   ${F('janela')?'<div role="dialog" aria-modal="true">Novidade no Studio <button>Entendi</button></div>':''}`);
   const c=app.querySelector('[contenteditable]'); escrever(c,d.descricao);
   c.addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); mudar(c,'\n'); }
@@ -86,15 +87,18 @@ function quando(){ const q=document.getElementById('quando'); if(!q) return; con
 function programar(){ const h=new Date(); d.data=`${h.getFullYear()}-${doisDig(h.getMonth()+1)}-${doisDig(h.getDate())}`; d.hora='00:00'; quando(); }
 function mes(n){ cal.m+=n; if(cal.m>12){cal.m=1;cal.a++} if(cal.m<1){cal.m=12;cal.a--} quando(); }
 function hora(i,v){ const h=d.hora.split(':'); h[i]=v; d.hora=h.join(':'); quando(); }
-function editorCapa(){ capaNova=null; const m=n=>`<div class="ImageUpload__root" onclick="this.querySelector('input')?.click()">${n?`<div class="ImageUpload__preview"><img src="data:,${n}"></div>`:''}</div>`;
-  document.getElementById('capa').innerHTML=`<div>${m('')}<input type="file" accept="image/png" style="display:none" onchange="capaNova=files[0].name+Date.now();this.previousElementSibling.innerHTML='<img src=\\'data:,'+capaNova+'\\'>'">
+function editorCapa(){ capaNova='quadro-automatico'; if(F('capa_lenta')) setTimeout(quadroAtrasado,60); const m=n=>`<div class="ImageUpload__root" onclick="this.querySelector('input')?.click()">${n?`<div class="ImageUpload__preview"><img src="data:,${n}"></div>`:''}</div>`;
+  document.getElementById('capa').innerHTML=`<div>${m('')}<input type="file" accept="image/png" style="display:none" onchange="const n=files[0].name+Date.now(),r=this.previousElementSibling;setTimeout(()=>{capaNova=n;r.innerHTML='<img src=\\'data:,'+n+'\\'>'},F('capa_lenta')?400:0)">
   <button class="header-button" onclick="document.getElementById('capa').innerHTML=''">Cancelar</button><button class="header-button" onclick="if(!F('capa'))d.capa=capaNova;document.getElementById('capa').innerHTML='';detalhes()">Salvar</button></div>`; }
+function quadroAtrasado(){ const r=document.querySelector('.ImageUpload__root'); if(r&&!r.innerHTML) r.innerHTML='<img src="data:,quadro-automatico">'; }
 function gravar(){ E.salvamentos=(E.salvamentos||0)+1;
   if(!F('nao_salva')){ if(F('perde_data')) d.data=d.hora=null; if(F('perde_musica')) d.musica=null;
+    if(F('data_errada')) d.data='2027-05-05'; if(F('perde_volume')&&d.musica) d.musica.db=-20; if(F('troca_faixa')) d.musica.nome='Intrusa';
     if(atual===null) E.itens.unshift({...d,id:String(257251200000+E.salvamentos)}); else E.itens[atual]=d; }
   guardar(); setTimeout(lista,100); }
 function editor(){ ed=structuredClone(d); alvo=null; aba='voce'; desenhar(true); setTimeout(()=>desenhar(),150); }
-function sairEditor(salvar){ if(salvar) d=ed; detalhes(salvar); }
+function sairEditor(salvar){ if(salvar){ d=ed; if(F('perde_capa')&&!E.resetou){ E.resetou=1; d.capa='quadro-do-video'; guardar(); }
+  if(F('autosalva')){ E.itens[atual]=structuredClone(d); guardar(); } } detalhes(salvar); }
 function volume(v){ if(F('volume')) return; if(alvo==='musica') ed.musica.db=+v; else ed.original=+v; }
 function desenhar(carregando){ const m=ed.musica, f=aba==='fav'?E.favoritas:[{id:'9',nome:'Loop On Me',tempo:'00:45'}];
   tela(`<div class="clip-forge-editor-header-right"><button class="Button__root Button__root--type-neutral" onclick="sairEditor(false)">Cancelar</button>

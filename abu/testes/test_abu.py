@@ -10,6 +10,7 @@ import threading
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest import mock
 
 from playwright.sync_api import sync_playwright
 
@@ -68,7 +69,7 @@ class Testes(unittest.TestCase):
                         url_upload=base + "?tela=upload", ritmo_digitacao_ms=0,
                         contas={"@teste": {"navegador": None, "pausados": ["Pausado"]}},
                         tempos_s={"tela": 1.5, "curto": 1, "pausa": 0.02, "upload": 1.5, "processar": 1.5,
-                                  "verificar": 3, "favoritos": 0.4})
+                                  "verificar": 3, "favoritos": 0.4, "rolar": 0.3, "reler": 0.5})
         self.cfg["regras"].update(hashtags_obrigatorias=[], hashtags_vedadas=[], disco_minimo_gib=0, bloqueios=[])
         self.ordem = {
             "ordem_id": "T-1", "tipo": "INCLUSAO", "conta": "@teste", "slot": AMANHA.isoformat(), "sku": "061",
@@ -269,9 +270,9 @@ class Testes(unittest.TestCase):
 
     def test_clique_proibido(self):
         estudio = t.Estudio(self.cfg, "@teste", self.pagina, self.raiz)
-        self.pagina.set_content('<button id=a>Agendar</button><button id=b>Descartar</button><button id=c>Substituir</button>'
+        self.pagina.set_content('<button id=a>Agendar</button><button id=b>Descartar</button><button id=c>Substituir</button><button id=f>Continuar</button><button id=g>+ Adicionar</button>'
                                 '<div id=d><button data-e2e="post_video_button"><i id=e>Ok</i></button></div>')
-        for alvo in "abcde":
+        for alvo in "abcdefg":
             with self.assertRaises(t.Parar):
                 estudio.clicar(self.pagina.locator(f"#{alvo}"))
 
@@ -322,6 +323,91 @@ class Testes(unittest.TestCase):
         self.revisao(["musica"])
         self.falhou("RECONCILIACAO_NECESSARIA", "não o 257251100008", ordem_id="T-3", draft_id="257251100008")
 
+    # --- achados da revisão de 29/12/2026
+    def test_so_conferir_aponta_o_que_esta_errado(self):
+        self.revisao([], texto=DESCRICAO.replace("\n\n", ""), ia=False, hora="10:00", original=-9)
+        r, saida = self.rodar()
+        self.assertEqual(saida, 0, r.get("erro"))
+        self.assertEqual(r["codigos"], ["CONFERIDO_SEM_MUDANCA", "DESCRICAO_DIFERENTE", "HORARIO_DIFERENTE",
+                                        "MARCACOES_DIFERENTES", "PENDENTE_MUSICA_HUMANA"])
+        self.assertNotIn("salvamentos", self.estado())
+
+    def test_hashtags_coladas_sao_corrigidas(self):
+        self.revisao(["descricao"], texto=DESCRICAO.replace(" #", "#"))
+        self.assertEqual(self.rodar()[1], 0)
+        self.assertEqual(self.estado()["itens"][2]["descricao"].rstrip(), DESCRICAO)
+
+    def test_volume_que_nao_ficou(self):
+        self.revisao(["volume"], musica={"nome": "Do titular", "id": "7", "db": -10}, falha="perde_volume")
+        self.falhou("RASCUNHO_SALVO", "volume", salvou=True)
+
+    def test_faixa_trocada(self):
+        self.montar(falha="troca_faixa")
+        self.assertNotIn("MUSICA_VALIDADA", self.falhou("ERRO", "Intrusa", salvou=True)["codigos"])
+
+    def test_data_errada_nao_libera_lote(self):
+        self.montar(falha="data_errada")
+        self.falhou("ERRO", "2027, 5, 5", salvou=True)
+        self.assertFalse((self.raiz / "homologacao.json").exists())
+
+    def test_piloto_sem_musica_nao_libera_lote(self):
+        self.montar(favoritas=[])
+        self.assertEqual(self.rodar()[1], 0)
+        self.assertFalse((self.raiz / "homologacao.json").exists())
+
+    def test_capa_perdida_no_editor_de_audio(self):
+        self.montar(falha="perde_capa")
+        r, saida = self.rodar()
+        self.assertEqual(saida, 0, r.get("erro"))
+        self.assertTrue(self.estado()["itens"][0]["capa"].startswith("CAPA.png"))
+        self.revisao(["musica"], falha="perde_capa")
+        self.assertIn("CAPA_ALTERADA", self.rodar(ordem_id="T-2")[0]["codigos"])
+
+    def test_quadro_automatico_nao_passa_por_capa(self):
+        self.montar(falha="capa_lenta")
+        r, saida = self.rodar()
+        self.assertEqual(saida, 0, r.get("erro"))
+        self.assertTrue(self.estado()["itens"][0]["capa"].startswith("CAPA.png"))
+
+    def test_ensaio_percebe_audio_salvo_sozinho(self):
+        self.revisao(["volume"], musica={"nome": "Do titular", "id": "7", "db": -10}, falha="autosalva")
+        self.falhou("ERRO", "alterou o rascunho", gravar=False)
+
+    def test_cota_esgotada_ainda_salva(self):
+        self.montar(falha="sem_cota")
+        r, saida = self.rodar()
+        self.assertEqual(saida, 0, r.get("erro"))
+        self.assertIn("LIMITE_10_DIA_ATINGIDO", r["codigos"])
+
+    def test_tela_coberta(self):
+        self.parada("coberta", "Conheça as novidades")
+
+    def test_tempo_esgotado_nao_salva(self):
+        self.cfg["tempo_maximo_s"] = 300
+        self.falhou("NAO_ENVIADO", "Não há tempo")
+
+    def test_horario_vence_no_meio(self):
+        original = abu.Execucao.resultado_das_verificacoes
+
+        def atrasar(execucao, lidos):
+            execucao.momento = datetime.now(p.BRASILIA) + timedelta(minutes=5)
+            return original(execucao, lidos)
+        with mock.patch.object(abu.Execucao, "resultado_das_verificacoes", atrasar):
+            self.falhou("HORARIO_VENCIDO", "nada foi salvo")
+
+    def test_palavra_comum_na_legenda_e_na_faixa(self):
+        velho = "Ideal para substituir e apagar a antiga"
+        self.revisao(["descricao", "musica"], texto=velho, ordem={"trecho_atual": velho},
+                     favoritas=[{"id": "5", "nome": "Post Sunrise", "tempo": "00:40"}])
+        r, saida = self.rodar()
+        self.assertEqual(saida, 0, r.get("erro"))
+
+    def test_disco_recusa_o_registro(self):
+        with mock.patch.object(p.Diario, "anotar", side_effect=[None, None, PermissionError("em uso")]):
+            r, saida = self.rodar()
+        self.assertEqual((saida, r["sucesso"]), (2, False))
+        self.assertIn("RASCUNHO_SALVO", r["codigos"])
+
     # --- partes sem tela
     def test_leituras(self):
         agora = datetime(2026, 12, 29, 10, 0, tzinfo=p.BRASILIA)
@@ -330,7 +416,12 @@ class Testes(unittest.TestCase):
         self.assertEqual(t.data_da_publicacao("2 de jan, 09:00", agora).year, 2027)
         self.assertEqual((t.segundos_da_faixa("00:30 · TikTok"), t.segundos_da_faixa("01:02:03")), (30, 3723))
         self.assertEqual(t.classificar("Nenhum problema encontrado. Pode ser removido se violar"), t.PASS)
-        self.assertIsNone(t.classificar("Você pode fazer até 10 verificações por dia"))
+        for texto in ("Você pode fazer até 10 verificações por dia", "Verificaremos se há possíveis violações",
+                      "Se houver problemas de direitos autorais encontrados, avisaremos"):
+            self.assertIsNone(t.classificar(texto))
+        self.assertEqual(t.classificar("Detectamos problemas de direitos autorais"), t.PROBLEMA)
+        self.assertEqual(t.repetido_em_48h("Adesivo LED para colar na base de copos", agora, "Adesivo LED para Copo", agora), "parecido")
+        self.assertIsNone(t.repetido_em_48h("Adesivo de parede", agora, "Adesivo LED para Copo", agora))
 
     def test_trava(self):
         with abu.Trava(self.raiz / "robo.lock"), self.assertRaises(t.Parar):

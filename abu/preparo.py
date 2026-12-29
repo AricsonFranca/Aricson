@@ -34,6 +34,23 @@ class Recusa(Exception):
         super().__init__(f"{codigo}: " + "; ".join(self.motivos))
 
 
+def ler_json(caminho):
+    caminho = Path(caminho)
+    return json.loads(caminho.read_text(encoding="utf-8")) if caminho.exists() else None
+
+
+def gravar_json(caminho, dados):
+    """Grava por inteiro ou não grava: uma queda de energia não deixa o arquivo pela metade."""
+    caminho = Path(caminho)
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+    temporario = caminho.with_suffix(".tmp")
+    with open(temporario, "w", encoding="utf-8") as arquivo:
+        json.dump(dados, arquivo, ensure_ascii=False, indent=2)
+        arquivo.flush()
+        os.fsync(arquivo.fileno())
+    os.replace(temporario, caminho)
+
+
 def simples(texto):
     """Minúsculas e sem acento, para comparar textos."""
     sem_acento = unicodedata.normalize("NFKD", texto).encode("ascii", "ignore").decode()
@@ -243,6 +260,8 @@ def validar_ordem(ordem, contas):
             erros.append(f"o campo {campo!r} é obrigatório e precisa ser texto")
     if not isinstance(ordem.get("elegibilidade"), dict):
         erros.append("falta o registro 'elegibilidade'")
+    if not isinstance(ordem.get("trecho_atual", ""), str):
+        erros.append("trecho_atual precisa ser texto")
     for campo in ("correcoes", "dispensas"):
         if not isinstance(ordem.get(campo, []), list):
             erros.append(f"{campo} precisa ser uma lista")
@@ -270,8 +289,11 @@ def validar_ordem(ordem, contas):
             erros.append("revisão exige o draft_id do rascunho")
         if "correcoes" not in ordem or not set(map(str, correcoes)) <= CORRECOES:
             erros.append(f"revisão exige a lista correcoes (vazia = só conferir), que aceita: {', '.join(sorted(CORRECOES))}")
-    elif ordem.get("draft_id"):
-        erros.append("inclusão não pode ter draft_id; use REVISAO")
+    else:
+        if ordem.get("draft_id"):
+            erros.append("inclusão não pode ter draft_id; use REVISAO")
+        if ordem.get("gravar") is False:
+            erros.append("inclusão não tem simulação: sair sem salvar deixaria um envio pela metade. Use 'conferir'")
     eleg = ordem["elegibilidade"]
     for campo, nome in (("g0_liberado", "Gate 0 liberado"), ("estoque_ok", "estoque confirmado")):
         if eleg.get(campo) is not True:
@@ -426,7 +448,7 @@ def preparar(ordem, config, agora=None):
         "ordem_id": ordem["ordem_id"], "tipo": ordem["tipo"], "conta": ordem["conta"], "sku": sku,
         "versao": versao, "modo": ordem["modo"], "gravar": ordem["gravar"], "produto": ficha["produto"],
         "slot": hora_de_brasilia(ordem["slot"]).isoformat(), "draft_id": ordem.get("draft_id"),
-        "correcoes": sorted(ordem.get("correcoes") or []), "pasta": str(pasta),
+        "trecho_atual": ordem.get("trecho_atual") or None, "correcoes": sorted(ordem.get("correcoes") or []), "pasta": str(pasta),
         "video": str(pasta / VIDEO), "capa": str(pasta / CAPA), "duracao_s": duracao, "capa_px": list(medidas),
         **hashes, "descricao": montar_descricao(legenda, hashtags),
         "origem_legenda": "substituicao aprovada" if ordem.get("legenda_aprovada") else "ficha",
@@ -443,21 +465,11 @@ class Diario:
         self.travas = Path(pasta) / "travas"
         self.itens = Path(pasta) / "checkpoints"
 
-    @staticmethod
-    def _gravar(caminho, dados):
-        caminho.parent.mkdir(parents=True, exist_ok=True)
-        temporario = caminho.with_suffix(".tmp")
-        with open(temporario, "w", encoding="utf-8") as arquivo:
-            json.dump(dados, arquivo, ensure_ascii=False, indent=2)
-            arquivo.flush()
-            os.fsync(arquivo.fileno())
-        os.replace(temporario, caminho)
-
     def _trava(self, conta, tipo):
         return self.travas / f"{conta.lstrip('@')}_{tipo}.json"
 
     def travar(self, conta, tipo, motivo):
-        self._gravar(self._trava(conta, tipo), {"motivo": motivo, "em": datetime.now(BRASILIA).isoformat()})
+        gravar_json(self._trava(conta, tipo), {"motivo": motivo, "em": datetime.now(BRASILIA).isoformat()})
 
     def liberar(self, conta, tipo, motivo):
         """Só por ação do titular. A trava não é apagada: vira histórico."""
@@ -466,7 +478,7 @@ class Diario:
             return False
         agora = datetime.now(BRASILIA)
         antiga = self._ler(caminho)
-        self._gravar(caminho.with_name(f"liberada_{agora:%Y%m%d_%H%M%S}_{caminho.name}"),
+        gravar_json(caminho.with_name(f"liberada_{agora:%Y%m%d_%H%M%S}_{caminho.name}"),
                      {**antiga, "liberada_em": agora.isoformat(), "motivo_liberacao": motivo})
         caminho.unlink()
         return True
@@ -515,11 +527,16 @@ class Diario:
                     plano["programar_para"] and r["programar_para"] == plano["programar_para"])):
                 raise Recusa("RECONCILIACAO_NECESSARIA",
                              f"a ordem {r['ordem_id']} já usa este slot ou horário nesta conta")
+            if (r["conta"], r["sku"]) == (plano["conta"], plano["sku"]) and abs(
+                    datetime.fromisoformat(r["programar_para"] or r["slot"])
+                    - datetime.fromisoformat(plano["programar_para"] or plano["slot"])) < timedelta(hours=48):
+                raise Recusa("ELEGIBILIDADE_DIVERGENTE",
+                             f"o SKU {r['sku']} já foi incluído a menos de 48 h nesta conta (ordem {r['ordem_id']})")
 
     def anotar(self, plano, fase, **dados):
         """Fases: INTENCAO (antes do upload), PRE_SALVAMENTO e FECHAMENTO (depois de reabrir)."""
         caminho = self.itens / f"{plano['ordem_id']}.json"
         antigo = self._ler(caminho) if caminho.exists() else dict(plano)
         agora = datetime.now(BRASILIA).isoformat(timespec="seconds")
-        self._gravar(caminho, {**antigo, **dados, "fase": fase,
+        gravar_json(caminho, {**antigo, **dados, "fase": fase,
                                "historico": [*antigo.get("historico", []), {"fase": fase, "em": agora}]})

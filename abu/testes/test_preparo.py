@@ -278,9 +278,10 @@ class Preparo(unittest.TestCase):
         diario.anotar(plano, "FECHAMENTO", codigos=["RECONCILIACAO_NECESSARIA"])  # gravação incerta também conta
         barra("já foi executada", ordem_id="T-1", tipo="REVISAO")
         barra("vídeo já foi usado")
+        barra("menos de 48 h", mp4_sha256="outro", slot="2027-01-04T18:00:00-03:00", programar_para=None)
         barra("já usa este slot", mp4_sha256="outro")
         barra("já usa este slot", mp4_sha256="outro", slot="outro")  # mesmo horário programado
-        diario.conferir({**novo, "mp4_sha256": "outro", "slot": "outro", "programar_para": None})
+        diario.conferir({**novo, "mp4_sha256": "outro", "slot": "2027-01-05T18:00:00-03:00", "programar_para": None})
         diario.conferir({**novo, "tipo": "REVISAO"})
         registro = diario.registros()[0]
         self.assertEqual((registro["contagem_antes"], len(registro["historico"])), (10, 2))

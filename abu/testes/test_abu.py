@@ -3,27 +3,38 @@ import functools
 import http.server
 import json
 import os
+import struct
 import sys
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
 AQUI = Path(__file__).resolve().parent
-sys.path.insert(0, str(AQUI.parent))
-import abu as rm
+sys.path[:0] = [str(AQUI.parent), str(AQUI)]
+import abu  # noqa: E402
+import preparo as p  # noqa: E402
+import tela as t  # noqa: E402
+from test_preparo import DESCRICAO, FICHA_NOVA, PNG_FIM, mp4  # noqa: E402
 
-A = {"id": "101", "nome": "Faixa A", "tempo": "00:41"}
-A_LONGA = {"id": "102", "nome": "Faixa A", "tempo": "01:23"}  # mesmo nome, outra faixa
-B = {"id": "103", "nome": "Faixa B", "tempo": "00:30"}
-OUTRA = {"id": "104", "nome": "Outra", "tempo": "00:30"}
+LONGA = {"id": "101", "nome": "Tiktok All Star", "tempo": "00:30"}
+CURTA = {"id": "102", "nome": "Vinheta", "tempo": "00:12"}
+OUTRA = {"id": "103", "nome": "Future", "tempo": "00:33"}
+AMANHA = (datetime.now(p.BRASILIA) + timedelta(days=1)).replace(hour=19, minute=30, second=0, microsecond=0)
 
 
 class Silencioso(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *_):
         pass
+
+
+def rascunho(texto, ident, **mudancas):
+    return {"id": ident, "descricao": texto, "capa": "antiga", "data": f"{AMANHA:%Y-%m-%d}", "hora": "19:30", "original": 0,
+            "musica": None, "divulgacao": True, "sua": False, "marca": True, "ia": True, "adulto": False, "vm": True,
+            "vc": True, **mudancas}
 
 
 class Testes(unittest.TestCase):
@@ -43,188 +54,290 @@ class Testes(unittest.TestCase):
         cls.srv.server_close()
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.cfg = rm.ler_json(AQUI.parent / "config.exemplo.json")
-        self.cfg.update(url_rascunhos=f"http://127.0.0.1:{self.srv.server_port}/estudio_falso.html",
-                        faixas=[{"nome": "Faixa A", "id": "101"}, {"nome": "Faixa B", "id": "103"}], contas={"@teste": {"navegador": None, "pausados": ["Pausado"]}},
-                        espera_ms=1500, espera_editor_ms=20, espera_salvar_ms=1500, espera_menu_ms=300,
-                        espera_rolagem_ms=20, pausa_entre_itens_ms=0)
-        self.pagina = self.nav.new_context().new_page()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.raiz = Path(tmp.name)
+        pasta = self.raiz / "SLOT_06_19h30_SKU_061_COLA"
+        pasta.mkdir()
+        (pasta / p.FICHA).write_bytes(FICHA_NOVA.encode())
+        (pasta / p.VIDEO).write_bytes(mp4())
+        (pasta / p.CAPA).write_bytes(b"\x89PNG\r\n\x1a\n" + struct.pack(">I4sII", 13, b"IHDR", 1080, 1920) + bytes(9) + PNG_FIM)
+        base = f"http://127.0.0.1:{self.srv.server_port}/estudio_falso.html"
+        self.cfg = json.loads((AQUI.parent / "config.exemplo.json").read_text(encoding="utf-8"))
+        self.cfg.update(url_rascunhos=base + "?tela=rascunhos", url_publicacoes=base + "?tela=publicacoes",
+                        url_upload=base + "?tela=upload", ritmo_digitacao_ms=0,
+                        contas={"@teste": {"navegador": None, "pausados": ["Pausado"]}},
+                        tempos_s={"tela": 1.5, "curto": 1, "pausa": 0.02, "upload": 1.5, "processar": 1.5,
+                                  "verificar": 3, "favoritos": 0.4})
+        self.cfg["regras"].update(hashtags_obrigatorias=[], hashtags_vedadas=[], disco_minimo_gib=0, bloqueios=[])
+        self.ordem = {
+            "ordem_id": "T-1", "tipo": "INCLUSAO", "conta": "@teste", "slot": AMANHA.isoformat(), "sku": "061",
+            "produto": "Cola Epóxi 20g", "pasta": str(pasta), "modo": "PILOTO", "gravar": True,
+            "elegibilidade": {"g0_liberado": True, "estoque_ok": True, "aprovado_por": "titular",
+                              "aprovado_em": "2027-01-02", "fonte": "inventário"}}
+        self.pagina = self.nav.new_context(timezone_id="America/Sao_Paulo").new_page()
         self.addCleanup(self.pagina.context.close)
-        self.preparar()
+        self.montar()
 
-    def preparar(self, **mudancas):
-        estado = {"conta": "@teste", "falha": "", "faixas": [OUTRA, A_LONGA, A, B],
-                  "itens": [{"titulo": t, "original": 0} for t in ("Escorredor", "Bandeja", "Pausado X")]}
-        estado.update(mudancas)
+    def montar(self, **mudancas):
+        estado = {"conta": "@teste", "falha": "", "favoritas": [CURTA, LONGA, OUTRA], "publicadas": [
+            {"titulo": "Luz Espeto Jardim: destaque plantas e vasos", "data": "28 de dez, 21:30 (GMT-3) Sao Paulo"}],
+            "itens": [rascunho("Escorredor de louça dobrável para a pia", "257251100001"),
+                      rascunho("Pausado: item que ninguém pode abrir", "257251100002")], **mudancas}
         self.pagina.goto(self.cfg["url_rascunhos"])
         self.pagina.evaluate("e => localStorage.estado = e", json.dumps(estado))
 
     def estado(self):
         return json.loads(self.pagina.evaluate("localStorage.estado"))
 
-    def rodar(self, **k):
-        return rm.executar(self.cfg, "@teste", self.pagina, self.tmp.name, **k)
+    def revisao(self, correcoes, texto=DESCRICAO, ordem=None, **mudancas):
+        """Deixa na conta um rascunho deste item e prepara a ordem de revisão dele."""
+        self.montar(**{k: v for k, v in mudancas.items() if k in ("falha", "favoritas")},
+                    itens=[rascunho("Escorredor de louça dobrável para a pia", "257251100001"),
+                           rascunho("Pausado: item que ninguém pode abrir", "257251100002"),
+                           rascunho(texto, "257251100003", **{k: v for k, v in mudancas.items() if k not in ("falha", "favoritas")})])
+        self.ordem.update(tipo="REVISAO", draft_id="257251100003", correcoes=correcoes, **(ordem or {}))
 
-    def test_simulacao_nao_altera(self):
-        r = self.rodar(rascunho="Escorredor")
-        self.assertEqual(r["itens"][0]["status"], "SIMULADO_OK")
-        self.assertEqual(r["itens"][0]["id"], "257251100000")
-        self.assertNotIn("salvamentos", self.estado())
-        self.assertNotIn("musica", self.estado()["itens"][0])
+    def rodar(self, **mudancas):
+        diario = p.Diario(self.raiz)
+        plano = p.preparar({**self.ordem, **mudancas}, self.cfg)
+        diario.conferir(plano)
+        r, saida = abu.Execucao(self.cfg, plano, t.Estudio(self.cfg, plano["conta"], self.pagina, self.raiz),
+                                diario, "pacote").executar()
+        final = self.estado()
+        for proibido in ("publicou", "excluiu", "descartou", "substituiu", "cortou"):
+            self.assertNotIn(proibido, final)
+        return r, saida
 
-    def test_simulacao_que_salva_e_denunciada(self):
-        self.preparar(falha="cancelar_salva")
-        r = self.rodar(rascunho="Escorredor")
-        self.assertIn("alterou o rascunho", r["itens"][0]["motivo"])
+    def falhou(self, codigo, trecho, saida=2, salvou=False, **mudancas):
+        r, codigo_saida = self.rodar(**mudancas)
+        self.assertEqual(codigo_saida, saida, r)
+        self.assertIn(codigo, r["codigos"], r.get("erro"))
+        self.assertIn(trecho, r["erro"]["motivo"])
+        self.assertEqual("salvamentos" in self.estado(), salvou)
+        return r
 
-    def test_faixa_fora_do_uso_comercial(self):
-        self.preparar(faixas=[dict(A, comercial=False)])
-        r = self.rodar(rascunho="Bandeja", gravar=True)
-        self.assertIn("Nenhuma faixa autorizada", r["itens"][0]["motivo"])
-        self.assertNotIn("salvamentos", self.estado())
+    # --- inclusão
+    def test_inclusao_completa(self):
+        r, saida = self.rodar()
+        self.assertEqual(saida, 0, r.get("erro"))
+        novo = self.estado()["itens"][0]
+        self.assertEqual(novo["descricao"].rstrip(), DESCRICAO)
+        self.assertEqual((novo["data"], novo["hora"]), (f"{AMANHA:%Y-%m-%d}", "19:30"))
+        self.assertTrue(novo["capa"].startswith("CAPA.png"))
+        self.assertEqual([novo[n] for n in ("divulgacao", "sua", "marca", "ia", "adulto", "vm", "vc")],
+                         [True, False, True, True, False, True, True])
+        self.assertEqual(novo["musica"], {"nome": "Tiktok All Star", "id": "101", "db": -40})  # a 1ª é curta demais
+        self.assertEqual(novo["original"], 0)
+        self.assertEqual(r["codigos"], ["RASCUNHO_SALVO", "MUSICA_VALIDADA"])
+        self.assertEqual((r["contagem_antes"], r["contagem_depois"], r["draft_id"]), (2, 3, novo["id"]))
+        self.assertEqual({v["resultado"] for v in r["verificacoes"].values()}, {"PASS"})
+        self.assertEqual(p.Diario(self.raiz).registros()[0]["fase"], "FECHAMENTO")
+        with self.assertRaisesRegex(p.Recusa, "já foi executada"):
+            self.rodar()
 
-    def test_musica_mais_longa_que_o_video_nao_salva(self):
-        self.preparar(falha="musica_longa")
-        r = self.rodar(rascunho="Bandeja", gravar=True)
-        self.assertIn("mais longa", r["itens"][0]["motivo"])
-        self.assertNotIn("salvamentos", self.estado())
+    def test_outro_mes(self):
+        longe = (AMANHA + timedelta(days=33)).replace(hour=8, minute=5)
+        r, saida = self.rodar(slot=longe.isoformat())
+        self.assertEqual(saida, 0, r.get("erro"))
+        novo = self.estado()["itens"][0]
+        self.assertEqual((novo["data"], novo["hora"]), (f"{longe:%Y-%m-%d}", "08:05"))
 
-    def test_sem_menu_do_perfil_nao_segue(self):
-        self.preparar(falha="sem_menu")
-        with self.assertRaisesRegex(rm.Parar, "menu do perfil"):
-            self.rodar(todos=True)
+    def test_horario_vencido_salva_sem_data(self):
+        r, saida = self.rodar(slot=(datetime.now(p.BRASILIA) + timedelta(minutes=5)).isoformat())
+        self.assertEqual(saida, 0, r.get("erro"))
+        self.assertIn("HORARIO_VENCIDO", r["codigos"])
+        self.assertIsNone(self.estado()["itens"][0]["data"])
 
-    def test_tempo_do_lote(self):
-        rm.gravar_json(Path(self.tmp.name) / "homologacao.json", {"@teste": {}})
-        self.cfg["tempo_maximo_lote_s"] = 0
-        r = self.rodar(todos=True, gravar=True)
-        self.assertEqual((len(r["itens"]), r["nao_processados"], r["sucesso"]), (1, ["Bandeja"], True))
+    def test_sem_favorita_util_salva_sem_musica(self):
+        for favoritas in ([], [CURTA]):
+            with self.subTest(favoritas):
+                self.montar(favoritas=favoritas)
+                r, saida = self.rodar(ordem_id=f"T-{len(favoritas)}")
+                self.assertEqual(saida, 0, r.get("erro"))
+                self.assertIn("PENDENTE_MUSICA_HUMANA", r["codigos"])
+                self.assertIsNone(self.estado()["itens"][0]["musica"])
+                for caminho in p.Diario(self.raiz).itens.glob("*.json"):
+                    caminho.unlink()
 
-    def test_grava_e_comprova(self):
-        r = self.rodar(rascunho="escorredor", gravar=True)
-        self.assertTrue(r["sucesso"], r)
-        self.assertEqual(r["itens"][0]["status"], "MUSICA_VALIDADA")
-        e = self.estado()
-        self.assertEqual(e["itens"][0]["musica"], {"nome": "Faixa A", "id": "101", "db": -40})
-        self.assertEqual(e["itens"][0]["original"], 0)
-        self.assertNotIn("publicou", e)
-        self.assertTrue(Path(r["arquivo"]).exists())
+    def test_duplicidade(self):
+        self.montar(itens=[rascunho(DESCRICAO, "257251100009"), rascunho("Pausado: item", "257251100002")])
+        self.falhou("RECONCILIACAO_NECESSARIA", "já existe um rascunho", saida=1)
+        self.montar(publicadas=[{"titulo": DESCRICAO, "data": "1 de jan, 10:00"}])
+        self.falhou("RECONCILIACAO_NECESSARIA", "já existe publicação", saida=1)
+        meses = "jan fev mar abr mai jun jul ago set out nov dez".split()
+        perto = AMANHA + timedelta(hours=30)
+        self.montar(publicadas=[{"titulo": "Conheça a cola epóxi 20g", "data":
+                                 f"{perto.day} de {meses[perto.month - 1]}, {perto:%H:%M} (GMT-3) Sao Paulo"}])
+        self.falhou("ELEGIBILIDADE_DIVERGENTE", "menos de 48 h", saida=1)
+        self.assertNotIn("envios", self.estado())
+        self.assertEqual(p.Diario(self.raiz).registros(), [])  # nada foi tentado: a ordem pode voltar
 
-    def test_lote_exige_prova_e_preserva_pausado(self):
-        with self.assertRaisesRegex(rm.Parar, "Antes do lote"):
-            self.rodar(todos=True, gravar=True)
-        self.rodar(rascunho="Escorredor", gravar=True)
-        r = self.rodar(todos=True, gravar=True)
-        self.assertEqual([i["status"] for i in r["itens"]], ["MUSICA_VALIDADA"])  # o já pronto não repete
-        self.assertNotIn("musica", self.estado()["itens"][2])
-        self.assertEqual(self.estado()["salvamentos"], 2)
+    def test_limite_de_50(self):
+        self.montar(itens=[rascunho(f"Pausado: item de número {i}", str(257251100100 + i)) for i in range(50)])
+        self.falhou("RECONCILIACAO_NECESSARIA", "50 rascunhos")
 
-    def test_lotes_seguidos_avancam(self):
-        self.preparar(itens=[{"titulo": t, "original": 0} for t in ("A1", "B1", "C1", "Pausado X")])
-        rm.gravar_json(Path(self.tmp.name) / "homologacao.json", {"@teste": {}})
-        feitos = [[i["titulo"] for i in self.rodar(todos=True, gravar=True, limite=1)["itens"]] for _ in range(4)]
-        self.assertEqual(feitos, [["A1"], ["B1"], ["C1"], []])
+    def parada(self, falha, trecho):
+        self.montar(falha=falha)
+        r = self.falhou("NAO_ENVIADO", trecho)
+        self.assertTrue(any(Path(e).with_suffix(".json").exists() for e in r["evidencias"]))
+        with self.assertRaisesRegex(p.Recusa, "TRAVA_ABERTA"):
+            self.rodar(ordem_id="T-2")
+        self.assertTrue(p.Diario(self.raiz).liberar("@teste", "INCLUSAO", "conferi"))
 
-    def test_pausado_nao_reconhecido_impede_o_lote(self):
-        self.cfg["contas"]["@teste"]["pausados"].append("Outro nome")
-        with self.assertRaisesRegex(rm.Parar, "Outro nome"):
-            self.rodar(todos=True)
+    def test_parada_no_envio(self):
+        self.parada("envio", "falha no envio")
 
-    def test_pausado_recusado(self):
-        with self.assertRaisesRegex(rm.Parar, "pausado"):
-            self.rodar(rascunho="Pausado", gravar=True)
+    def test_parada_por_janela(self):
+        self.parada("janela", "Janela inesperada")
 
-    def test_volume_diferente_so_relata(self):
-        self.preparar(itens=[{"titulo": "A", "original": 0, "musica": {"nome": "X", "db": -10}}])
-        r = self.rodar(rascunho="A", gravar=True)
-        self.assertEqual(r["itens"][0]["status"], "JA_TEM_MUSICA_VOLUME_DIFERENTE")
-        self.assertNotIn("salvamentos", self.estado())
+    def test_parada_no_processamento(self):
+        self.parada("processando_sempre", "não ficou pronta")
 
-    def test_faixa_reserva(self):
-        self.preparar(faixas=[B])
-        self.assertEqual(self.rodar(rascunho="Bandeja")["itens"][0]["faixa"], "Faixa B")
+    def test_parada_no_texto(self):
+        self.parada("texto_errado", "não ficou igual")
 
-    def test_faixa_nao_autorizada(self):
-        self.preparar(faixas=[OUTRA, A_LONGA])
-        r = self.rodar(rascunho="Bandeja", gravar=True)
-        self.assertEqual(r["itens"][0]["status"], "ERRO")
-        self.assertNotIn("salvamentos", self.estado())
+    def test_parada_na_capa(self):
+        self.parada("capa", "capa não mudou")
 
-    def test_original_fora_de_zero_nao_salva(self):
-        self.preparar(itens=[{"titulo": "A", "original": -6}])
-        self.assertFalse(self.rodar(rascunho="A", gravar=True)["sucesso"])
-        self.assertNotIn("salvamentos", self.estado())
+    def test_parada_por_musica_longa(self):
+        self.parada("musica_longa", "mais longa")
 
-    def test_nao_persistiu_para_o_lote(self):
-        self.preparar(falha="nao_salva")
-        rm.gravar_json(Path(self.tmp.name) / "homologacao.json", {"@teste": {}})
-        r = self.rodar(todos=True, gravar=True)
-        self.assertFalse(r["sucesso"])
-        self.assertEqual(len(r["itens"]), 1)
-        self.assertEqual(r["nao_processados"], ["Bandeja"])
+    def test_parada_no_volume(self):
+        self.parada("volume", "volume não ficou")
 
-    def test_titulos_iguais(self):
-        self.preparar(itens=[{"titulo": "A", "original": 0}] * 2)
-        with self.assertRaisesRegex(rm.Parar, "2 rascunhos"):
-            self.rodar(rascunho="A")
+    def test_nao_salvou(self):
+        self.montar(falha="nao_salva")
+        self.falhou("RECONCILIACAO_NECESSARIA", "contagem 2 -> 2", salvou=True)
+        self.assertEqual(p.Diario(self.raiz).registros()[0]["fase"], "PRE_SALVAMENTO")  # só o titular conclui
 
-    def test_conta_errada_e_parecida(self):
-        for conta in ("@outra", "@teste2"):
-            self.preparar(conta=conta)
-            with self.assertRaisesRegex(rm.Parar, "Conta errada"):
-                self.rodar(todos=True)
+    def test_salvou_diferente(self):
+        self.montar(falha="perde_musica")
+        self.assertIn("RASCUNHO_SALVO", self.falhou("ERRO", "não confere", salvou=True)["codigos"])
 
-    def test_verificacao_do_tiktok(self):
-        self.preparar(falha="captcha")
-        with self.assertRaisesRegex(rm.Parar, "verificação"):
-            self.rodar(todos=True)
+    def test_agendamento_nao_persistiu(self):
+        self.montar(falha="perde_data")
+        r, saida = self.rodar()
+        self.assertEqual(saida, 0, r.get("erro"))
+        self.assertIn("UI_NAO_PERSISTE_AGENDAMENTO", r["codigos"])
+
+    def verificacao(self, falha, codigo):
+        self.montar(falha=falha)
+        r, saida = self.rodar()
+        self.assertEqual(saida, 0, r.get("erro"))
+        self.assertEqual(r["codigos"][:-2], [codigo] if codigo else [])
+
+    def test_verificacao_no_limite_diario(self):
+        self.verificacao("limite", "LIMITE_10_DIA_ATINGIDO")
+
+    def test_verificacao_com_erro_repetido(self):
+        self.verificacao("erro_verificacao", "ERRO_APOS_RETENTATIVA")
+
+    def test_verificacao_com_erro_uma_vez(self):
+        self.verificacao("erro_uma_vez", None)
+
+    def test_verificacao_com_problema(self):
+        self.verificacao("problema", "PROBLEMA_DETECTADO")
+
+    def test_verificacao_sem_fim(self):
+        self.verificacao("sem_fim", "NAO_CONCLUIDA_NO_PRAZO")
+
+    def test_volume_aplicado_com_tab(self):
+        self.montar(falha="so_tab")
+        self.assertEqual(self.rodar()[1], 0)
+        self.assertEqual(self.estado()["itens"][0]["musica"]["db"], -40)
+
+    def test_lote_exige_piloto_do_dia(self):
+        self.falhou("PILOTO_NECESSARIO", "PILOTO", modo="LOTE")
+        self.assertEqual(self.rodar()[1], 0)
+        self.montar()
+        registro = p.Diario(self.raiz).itens / "T-1.json"
+        registro.unlink()
+        self.assertEqual(self.rodar(modo="LOTE", ordem_id="T-2")[1], 0)
+
+    # --- conta e tela
+    def test_conta_e_bloqueios(self):
+        for mudanca, trecho in (({"conta": "@teste2"}, "Conta errada"), ({"falha": "captcha"}, "pediu verificação"),
+                                ({"falha": "sem_menu"}, "menu do perfil"), ({"falha": "contagem_errada"}, "a tela anuncia"),
+                                ({"itens": [rascunho("Escorredor de louça", "257251100001")]}, "pausados")):
+            with self.subTest(trecho):
+                self.montar(**mudanca)
+                r, saida = self.rodar()
+                self.assertEqual(saida, 2)
+                self.assertIn(trecho.lower(), r["erro"]["motivo"].lower())
+                self.assertNotIn("envios", self.estado())
 
     def test_clique_proibido(self):
-        self.pagina.set_content("<button>Programar</button>")
-        robo = rm.Robo(self.cfg, "@teste", self.pagina, self.tmp.name)
-        with self.assertRaisesRegex(rm.Parar, "proibido"):
-            robo.clicar(self.pagina.locator("button"))
+        estudio = t.Estudio(self.cfg, "@teste", self.pagina, self.raiz)
+        self.pagina.set_content('<button id=a>Agendar</button><button id=b>Descartar</button><button id=c>Substituir</button>'
+                                '<div id=d><button data-e2e="post_video_button"><i id=e>Ok</i></button></div>')
+        for alvo in "abcde":
+            with self.assertRaises(t.Parar):
+                estudio.clicar(self.pagina.locator(f"#{alvo}"))
 
-    def test_sem_calibracao(self):
-        self.cfg["seletores"]["campo_db"] = rm.A_CALIBRAR
-        with self.assertRaisesRegex(rm.Parar, "calibrado"):
-            self.rodar(todos=True)
+    def test_pausado_nunca_abre(self):
+        estudio = t.Estudio(self.cfg, "@teste", self.pagina, self.raiz)
+        titulos = estudio.rascunhos()
+        with self.assertRaisesRegex(t.Parar, "pausado"):
+            estudio.abrir_rascunho(1, titulos[1])
 
-    def test_mapear(self):
-        rm.mapear(self.pagina, self.tmp.name, "@teste", aguardar=lambda _: None)
-        mapa = rm.ler_json(Path(self.tmp.name) / "mapa" / "teste" / "1_lista.json")
-        self.assertTrue(mapa[0]["elementos"])
+    # --- revisão
+    def test_simulacao_nao_altera(self):
+        self.revisao(["descricao", "capa", "musica", "volume", "horario"], hora="10:00", ia=False)
+        antes = self.estado()
+        r, saida = self.rodar(gravar=False)
+        self.assertEqual((saida, r["codigos"][-1]), (0, "SIMULADO_OK"), r.get("erro"))
+        self.assertEqual(self.estado(), antes)
+
+    def test_revisao_so_do_que_foi_pedido(self):
+        self.revisao(["musica"], hora="10:00", ia=False)
+        r, saida = self.rodar()
+        self.assertEqual(saida, 0, r.get("erro"))
+        item = self.estado()["itens"][2]
+        self.assertEqual((item["musica"]["db"], item["hora"], item["ia"], item["capa"], item["id"]),
+                         (-40, "10:00", False, "antiga", "257251100003"))
+        self.assertNotIn("envios", self.estado())
+
+    def test_revisao_da_descricao(self):
+        velho = "Cola velha que o titular mandou trocar hoje"
+        self.revisao(["descricao"], texto=velho, ordem={"trecho_atual": velho})
+        r, saida = self.rodar()
+        self.assertEqual(saida, 0, r.get("erro"))
+        self.assertEqual(self.estado()["itens"][2]["descricao"].rstrip(), DESCRICAO)
+        self.assertIn("PENDENTE_MUSICA_HUMANA", r["codigos"])
+
+    def test_revisao_com_musica_existente(self):
+        musica = {"nome": "Escolhida pelo titular", "id": "7", "db": -20}
+        self.revisao(["musica"], musica=musica)
+        r, saida = self.rodar()
+        self.assertEqual((saida, self.estado()["itens"][2]["musica"]), (0, musica), r.get("erro"))
+        self.assertIn("CONFERIDO_SEM_MUDANCA", r["codigos"])
+        self.revisao(["volume"], musica=musica)
+        r, saida = self.rodar(ordem_id="T-2")
+        self.assertEqual((saida, self.estado()["itens"][2]["musica"]["db"]), (0, -40), r.get("erro"))
+
+    def test_revisao_de_quem_nao_esta_na_lista(self):
+        self.revisao(["musica"], texto="Outro texto completamente diferente")
+        self.falhou("PULADO_NAO_ESTA_EM_RASCUNHOS", "nenhum rascunho", saida=1)
+        self.revisao(["musica"])
+        self.falhou("RECONCILIACAO_NECESSARIA", "não o 257251100008", ordem_id="T-3", draft_id="257251100008")
+
+    # --- partes sem tela
+    def test_leituras(self):
+        agora = datetime(2026, 12, 29, 10, 0, tzinfo=p.BRASILIA)
+        self.assertEqual(t.ler_data("3 de jan de 2027"), (2027, 1, 3))
+        self.assertEqual(t.data_da_publicacao("28 de dez, 21:30 (GMT-3) Sao Paulo", agora).year, 2026)
+        self.assertEqual(t.data_da_publicacao("2 de jan, 09:00", agora).year, 2027)
+        self.assertEqual((t.segundos_da_faixa("00:30 · TikTok"), t.segundos_da_faixa("01:02:03")), (30, 3723))
+        self.assertEqual(t.classificar("Nenhum problema encontrado. Pode ser removido se violar"), t.PASS)
+        self.assertIsNone(t.classificar("Você pode fazer até 10 verificações por dia"))
 
     def test_trava(self):
-        caminho = Path(self.tmp.name) / "x.lock"
-        for _ in range(2):  # a sobra do arquivo não bloqueia a execução seguinte
-            with rm.Trava(caminho):
-                with self.assertRaises(rm.Parar):
-                    rm.Trava(caminho).__enter__()
+        with abu.Trava(self.raiz / "robo.lock"), self.assertRaises(t.Parar):
+            abu.Trava(self.raiz / "robo.lock").__enter__()
 
     def test_entrar(self):
-        rm.entrar(self.pagina, self.cfg, "@teste", self.tmp.name, aguardar=lambda _: None)
-
-    def test_ordem_exige_autorizacao_e_limite(self):
-        cfg = Path(self.tmp.name) / "c.json"
-        fila = Path(self.tmp.name) / "fila"
-        (fila / "inbox").mkdir(parents=True)
-        self.assertEqual(rm.main(["ordem", "--conta", "@teste", "--config", str(AQUI.parent / "config.exemplo.json"),
-                                  "--todos", "--limite", "1", "--autorizado"]), 2)  # desativado por padrão
-        self.cfg["ordem"].update(fila=str(fila), habilitada=True)
-        self.cfg["pasta_dados"] = self.tmp.name
-        rm.gravar_json(cfg, self.cfg)
-        base = ["ordem", "--conta", "@teste", "--config", str(cfg), "--todos"]
-        self.assertEqual(rm.main(base + ["--limite", "5"]), 2)
-        self.assertEqual(rm.main(base + ["--autorizado"]), 2)
-        self.assertEqual(rm.main(base + ["--autorizado", "--limite", "6"]), 2)
-        self.assertEqual(list((fila / "inbox").iterdir()), [])
-        self.assertEqual(rm.main(base + ["--autorizado", "--limite", "5", "--gravar"]), 0)
-        ordem = rm.ler_json(next((fila / "inbox").iterdir()))
-        self.assertEqual(ordem["payload"]["args"],
-                         ["executar", "--conta", "@teste", "--todos", "--limite", "5", "--gravar"])
+        abu.entrar(self.pagina, self.cfg, "@teste", self.raiz, aguardar=lambda _: "")
 
 
 if __name__ == "__main__":

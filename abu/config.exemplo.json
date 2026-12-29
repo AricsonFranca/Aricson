@@ -3,12 +3,6 @@
   "pasta_dados": "%LOCALAPPDATA%\\abu",
   "volume_musica_db": -40,
   "volume_original_db": 0,
-  "faixas": [
-    {
-      "nome": "Nome exato da faixa",
-      "id": "data-item-id da faixa"
-    }
-  ],
   "contas": {
     "@sua_conta": {
       "navegador": "chrome",
@@ -18,39 +12,51 @@
     }
   },
   "seletores": {
+    "conta_logada": "[data-tt=\"Header_NewHeader_TUXMenu\"] a[href*=\"/@\"]",
     "botao_avatar": [
       "[data-tt^=\"Header_NewHeader\"]:has(img)",
       "[aria-haspopup]:has(img)"
     ],
-    "conta_logada": "[data-tt=\"Header_NewHeader_TUXMenu\"] a[href*=\"/@\"]",
     "linha_rascunho": "[data-tt=\"components_DraftRowLayout_FlexRow\"]:has(button [data-icon=\"Pen\"])",
     "titulo_rascunho": "[data-tt=\"components_DraftCells_TruncateText\"] > [data-tt=\"components_DraftCells_TUXText\"]",
     "abrir_rascunho": "button[data-tt=\"components_DraftCells_Clickable\"]:has([data-icon=\"Pen\"])",
     "botao_sons": "button.editor-entrance:has([data-icon=\"MusicNote\"])",
-    "aba_recente": "button[role=\"tab\"][aria-controls=\"panel-recent_use\"]",
-    "filtro_abrir": ".MusicPanelFilterIconTrigger__trigger",
-    "filtro_grupo": ".MusicPanelFilter__popoverContainer > .MusicPanelFormRadioGroup__wrap:first-child",
-    "filtro_opcao": ".MusicPanelFilter__popoverContainer > .MusicPanelFormRadioGroup__wrap:first-child .MusicPanelFormRadioGroup__option",
-    "filtro_ativo": ".MusicPanelFilter__popoverContainer > .MusicPanelFormRadioGroup__wrap:first-child .MusicPanelFormRadioGroup__optionActive",
-    "linha_faixa": "[role=\"tabpanel\"] [data-item-id=\"{id}\"] .MusicPanelMusicItem__container",
-    "botao_mais": "button:has([data-icon=\"PlusBold\"])",
-    "barra_musica": ".BaseClip__root:has([class*=\"AudioClip__root\"])",
+    "linha_publicacao": "[data-tt=\"components_PostInfoCell_FlexColumn\"]:has(a[data-tt=\"components_PostInfoCell_a\"])",
+    "titulo_publicacao": "a[data-tt=\"components_PostInfoCell_a\"]",
+    "arquivo_video": "input[type=\"file\"][multiple]",
+    "descricao": "[data-e2e=\"caption_container\"] .public-DraftEditor-content[contenteditable=\"true\"]",
+    "contador": "[data-e2e=\"caption_container\"] .word-count",
+    "area_capa": "[data-e2e=\"cover_container\"]",
+    "editar_capa": "[data-e2e=\"cover_container\"] .edit-container",
+    "envio_capa": ".ImageUpload__root",
+    "botoes_capa": "button.header-button",
+    "opcao_programar": "[data-e2e=\"schedule_container\"] input[value=\"schedule\"]",
+    "campo_data": "[aria-label=\"Select date\"]",
+    "campo_hora": "[aria-label=\"Select time\"]",
+    "valor_horario": ".Picker__value",
+    "calendario": ".DatePicker__grid",
+    "divulgacao": "[data-e2e=\"disclose_content_container\"] .Switch__content",
+    "caixa_marca": ".text-container label.Checkbox__root",
+    "ia": "[data-e2e=\"aigc_container\"] .Switch__content",
+    "publico_18": "[class*=\"switchWrapper-\"] .Switch__content",
+    "verificar_musica": ".copyright-check .Switch__content",
+    "verificar_conteudo": ".headline-switch .Switch__content",
+    "salvar_rascunho": "button[data-e2e=\"save_draft_button\"]",
+    "janela": "[role=\"dialog\"][aria-modal=\"true\"]",
     "clipe_video": ".BaseClip__root:has([class*=\"VideoClip__root\"])",
+    "barra_musica": ".BaseClip__root:has([class*=\"AudioClip__root\"])",
+    "carregando": ".VideoClip__loading",
+    "miniatura": ".VideoClip__thumbnailContainer div",
     "campo_db": "input.PropSettingInput__input[maxlength=\"3\"]",
-    "botao_salvar_editor": ".clip-forge-editor-header-right button.Button__root--type-primary:has-text(\"Salvar\")",
-    "botao_cancelar": ".clip-forge-editor-header-right button.Button__root--type-neutral:has-text(\"Cancelar\")",
-    "botao_salvar_rascunho": "button[data-e2e=\"save_draft_button\"][aria-disabled=\"false\"]",
-    "aba_favoritos": "button[role=\"tab\"][aria-controls=\"panel-favorites\"]"
+    "aba_favoritos": "button[role=\"tab\"][aria-controls=\"panel-favorites\"]",
+    "painel_favoritos": "#panel-favorites",
+    "item_favorito": "#panel-favorites [role=\"listitem\"][data-item-id]",
+    "titulo_faixa": ".MusicPanelMusicItem__infoBasicTitle",
+    "detalhe_faixa": ".MusicPanelMusicItem__infoBasicDesc",
+    "mais_favorito": ".MusicPanelMusicItem__operation button:has([data-icon=\"PlusBold\"])",
+    "salvar_editor": ".clip-forge-editor-header-right button.Button__root--type-primary:has-text(\"Salvar\")",
+    "cancelar_editor": ".clip-forge-editor-header-right button.Button__root--type-neutral:has-text(\"Cancelar\")"
   },
-  "ordem": {
-    "fila": "%LOCALAPPDATA%\\fila",
-    "orquestrador": "nome",
-    "frente": "nome da frente",
-    "politica": "nome da política",
-    "habilitada": false
-  },
-  "executor": "abu",
-  "decisoes_do_titular": {},
   "regras": {
     "antecedencia_minutos": 20,
     "disco_minimo_gib": 10,
@@ -98,5 +104,8 @@
         "produtos": []
       }
     ]
-  }
+  },
+  "url_publicacoes": "https://www.tiktok.com/tiktokstudio/content",
+  "url_upload": "https://www.tiktok.com/tiktokstudio/upload?from=creator_center",
+  "tempo_maximo_s": 780
 }

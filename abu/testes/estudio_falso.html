@@ -1,50 +1,114 @@
 <!doctype html><meta charset="utf-8"><title>Imitação do TikTok Studio (somente testes)</title>
 <style>.BaseClip__root{position:absolute;height:30px;left:0} .tempo{position:relative;height:90px;margin-top:20px}
-header{height:50px;text-align:right}</style>
+header{height:50px;text-align:right} .col{display:inline-block;width:60px;height:90px;overflow:auto;vertical-align:top}
+.edit-container,.ImageUpload__root{width:80px;height:80px;border:1px solid} .Switch__content{width:30px;height:16px;border:1px solid}
+.DatePicker__grid span{display:inline-block;width:30px} [contenteditable]{min-height:60px;border:1px solid;white-space:pre-wrap}
+.VideoClip__thumbnailContainer div{width:20px;height:20px}</style>
 <header><button data-tt="Header_NewHeader_Clickable" onclick="menu()"><img width="30" height="30" alt=""></button><div id="menu"></div></header>
 <main id="app"></main>
 <script>
-// Estado "do servidor" em localStorage; o editor trabalha numa cópia até salvar.
-// Classes e atributos copiados do mapa real da tela (28/12/2026).
-const E = JSON.parse(localStorage.estado || 'null') || {conta:'@teste', itens:[], faixas:[], falha:''};
-const salvar = () => localStorage.estado = JSON.stringify(E);
-const app = document.getElementById('app');
-let atual, copia, ed, alvo, aba, painel, comercial;
-const tela = h => app.innerHTML = h;
-const icone = n => `<span data-icon="${n}">*</span>`;
-function menu(){ const m=document.getElementById('menu');
-  if(E.falha==='sem_menu') return;
+// Estado "do servidor" em localStorage; a tela Detalhes e o editor trabalham em cópias até salvar.
+// Classes e atributos copiados dos mapas reais da tela (28/12/2026). O interior do calendário, da lista de
+// horas e do envio de capa NÃO foi mapeado: aqui é uma suposição.
+const E = JSON.parse(localStorage.estado || 'null') || {conta:'@teste', itens:[], publicadas:[], favoritas:[], falha:''};
+const guardar = () => localStorage.estado = JSON.stringify(E);
+const F = n => E.falha === n;
+const app = document.getElementById('app'), tela = h => app.innerHTML = h;
+const icone = n => `<span data-icon="${n}">*</span>`, tab = new URLSearchParams(location.search).get('tela');
+const MESES = ['Janeiro','Fevereiro','Março','Abril','Maio','Junho','Julho','Agosto','Setembro','Outubro','Novembro','Dezembro'];
+let atual = null, d, ed, alvo, aba, cal = null, horas = false, capaNova = null, enviado = '';
+function menu(){ if(F('sem_menu')) return; const m=document.getElementById('menu');
   m.innerHTML = m.innerHTML ? '' : `<div data-tt="Header_NewHeader_TUXMenu"><a class="TUXMenuItem" href="https://www.tiktok.com/${E.conta}">Perfil</a></div>`; }
-addEventListener('keydown', e => { if(e.key==='Escape') document.getElementById('menu').innerHTML=''; });
-function lista(){ history.replaceState(0,'',location.pathname);
-  tela(E.falha==='captcha' ? '<p>Verifique para continuar</p>' : '<div>Cabeçalho</div>' + E.itens.map((x,i)=>`
-  <div data-tt="components_DraftRowLayout_FlexRow"><span data-tt="components_DraftCells_TruncateText"><span data-tt="components_DraftCells_TUXText">${x.titulo}</span></span>
-  <button data-tt="components_DraftCells_Clickable" onclick="detalhes(${i})">${icone('Pen')}</button>
-  <button data-tt="components_DraftCells_Clickable">${icone('Trash')}Excluir</button></div>`).join('')); }
-function detalhes(i){ atual=i; copia=structuredClone(E.itens[i]); history.replaceState(0,'','?draft='+(257251100000+i)); telaDetalhes(); }
-function telaDetalhes(processando){ tela(`<button class="editor-entrance">${icone('Scissors')}Editar</button>
+addEventListener('keydown', e => { if(e.key==='Escape'){ document.getElementById('menu').innerHTML='';
+  if(cal||horas){ cal=null; horas=false; quando(); } } });
+function lista(){ history.replaceState(0,'',location.pathname+'?tela=rascunhos');
+  if(F('captcha')) return tela('<p>Verifique para continuar</p>');
+  tela(`<div data-tt="Header_HeaderTabBar_Container">Publicações 865 Rascunhos ${E.itens.length+(F('contagem_errada')?1:0)}</div>` + E.itens.map((x,i)=>`
+  <div data-tt="components_DraftRowLayout_FlexRow"><span data-tt="components_DraftCells_TruncateText"><span data-tt="components_DraftCells_TUXText">${x.descricao}</span></span>
+  <button data-tt="components_DraftCells_Clickable" onclick="abrir(${i})">${icone('Pen')}</button>
+  <button data-tt="components_DraftCells_Clickable" onclick="E.excluiu=1;guardar()">${icone('Trash')}Excluir</button></div>`).join('')); }
+function publicacoes(){ tela(E.publicadas.map(x=>`<div data-tt="components_PostInfoCell_FlexColumn"><a data-tt="components_PostInfoCell_a" href="#">${x.titulo}</a>
+  <div data-tt="components_PublishStageLabel_FlexCenter">${x.data}</div></div>`).join('')); }
+function upload(){ tela(`<div>Um vídeo que você estava editando não foi salvo. Continuar editando?<button onclick="E.descartou=1;guardar()">Descartar</button><button>Continuar</button></div>
+  <button data-e2e="select_video_button">Selecionar vídeos</button><input type="file" multiple accept="video/*" style="display:none" onchange="receber(files)">`); }
+function receber(f){ if(F('envio')) return tela('<p>Falha ao enviar o vídeo</p>');
+  E.envios=(E.envios||0)+1; guardar(); atual=null; enviado=f[0].name;
+  d={descricao:f[0].name.replace('.mp4',''), capa:'quadro', data:null, hora:null, original:0, musica:null,
+    divulgacao:false, sua:false, marca:false, ia:false, adulto:false, vm:true, vc:true};
+  tela(`<p>${enviado} Enviando 40%</p>`); setTimeout(detalhes,150); }
+function abrir(i){ atual=i; d=structuredClone(E.itens[i]); history.replaceState(0,'','?draft='+d.id); detalhes(); }
+const chave = (n,classe='Switch__content') => `<div class="${classe}" role="switch" aria-checked="${!!d[n]}" onclick="trocar('${n}')"></div>`;
+function trocar(n){ d[n]=!d[n]; if(n==='divulgacao'&&!d[n]) d.sua=d.marca=false; if(n==='vm'||n==='vc') verificar(n); opcoes(); }
+const situacao = {};
+function verificar(n){ clearTimeout(situacao['t'+n]); situacao[n]=''; if(!d[n]) return;
+  situacao[n]='Verificando…'; situacao['t'+n]=setTimeout(()=>{ situacao['q'+n]=(situacao['q'+n]||0)+1;
+    situacao[n] = F('limite') ? 'Você atingiu o limite diário de verificações.' : F('problema')&&n==='vm' ? 'Problema de direitos autorais detectado.'
+      : F('erro_verificacao')&&n==='vc' || F('erro_uma_vez')&&n==='vc'&&situacao.qvc<2 ? 'Algo deu errado. Tente de novo mais tarde.'
+      : F('sem_fim') ? 'Verificando…' : 'Nenhum problema encontrado. No entanto, ainda pode ser removido se ele violar nossas Diretrizes.'; opcoes(); },150); }
+function detalhes(processando){ const falta=processando||F('processando_sempre');
+  tela(`${atual===null?`<p>${enviado} 1080P Enviado (35.02MB) <button onclick="E.substituiu=1;guardar()">Substituir</button></p>`:''}
+  <div data-e2e="caption_container"><div class="public-DraftEditor-content" contenteditable="true"></div><span class="word-count"></span></div>
+  <div data-e2e="cover_container"><div class="edit-container" onclick="editorCapa()">Editar capa<img width="10" height="10" src="data:,${d.capa}"></div></div>
+  <div id="capa"></div><div id="quando"></div>
+  <button class="editor-entrance" onclick="E.cortou=1;guardar()">${icone('Scissors')}Editar</button>
   <button class="editor-entrance" data-button-name="sounds" onclick="editor()">${icone('MusicNote')}Sons</button>
-  <button data-e2e="save_draft_button" aria-disabled="${!!processando}" onclick="gravar()">Salvar rascunho</button>
-  <button data-e2e="post_video_button" onclick="E.publicou=1;salvar()">Programar</button>`);
-  if(processando) setTimeout(telaDetalhes, 300); }
-function gravar(){ if(E.falha!=='nao_salva') E.itens[atual]=copia; E.salvamentos=(E.salvamentos||0)+1; salvar(); setTimeout(lista,100); }
-function editor(){ ed=structuredClone(copia); alvo=null; aba='para'; painel=false; comercial=false; desenhar(); }
-function cancelar(){ if(E.falha==='cancelar_salva'){ E.itens[atual]=ed; salvar(); } telaDetalhes(); }
-function confirmar(){ copia=ed; telaDetalhes(true); }
-function volume(v){ if(alvo==='musica') ed.musica.db=+v; else ed.original=+v; }
-function desenhar(){ const m=ed.musica, f = aba==='recente' ? E.faixas.filter(x=>!comercial||x.comercial!==false) : [{id:'9',nome:'Loop On Me',tempo:'00:30'}];
-  tela(`<div class="clip-forge-editor-header-right"><button class="Button__root Button__root--type-neutral" onclick="cancelar()">Cancelar</button>
-  <button class="Button__root Button__root--type-primary" onclick="confirmar()">Salvar</button></div>
-  <button role="tab" aria-controls="panel-for_you">Para você</button><button role="tab" aria-controls="panel-recent_use" onclick="aba='recente';desenhar()">Recente</button>
-  <div class="MusicPanelFilterIconTrigger__trigger" onclick="painel=!painel;desenhar()">Filtro</div>
-  ${painel?`<div class="MusicPanelFilter__popoverContainer"><div class="MusicPanelFormRadioGroup__wrap"><div class="MusicPanelFormRadioGroup__option ${comercial?'MusicPanelFormRadioGroup__optionActive':''}" onclick="comercial=!comercial;desenhar()">Uso comercial</div></div>
-    <div class="MusicPanelFormRadioGroup__wrap"><div class="MusicPanelFormRadioGroup__option">Curta</div><div class="MusicPanelFormRadioGroup__option">Longa</div></div></div>`:''}
-  <div role="tabpanel">${f.map(x=>`<div role="listitem" data-item-id="${x.id}"><div class="MusicPanelMusicItem__wrap"><div class="MusicPanelMusicItem__container">
-    <div class="MusicPanelMusicItem__infoBasicTitle">${x.nome}</div><span>${x.tempo||''}</span>
-    <button class="Button__root Button__root--type-primary" onclick="incluir('${x.id}')">${icone('PlusBold')}</button></div></div></div>`).join('')}</div>
-  <div class="tempo"><div class="BaseClip__root" style="top:0;width:400px" onclick="alvo='original';desenhar()"><div class="VideoClip__root">vídeo</div></div>
-  ${m?`<div class="BaseClip__root" style="top:40px;width:${E.falha==='musica_longa'?700:400}px" onclick="alvo='musica';desenhar()"><div class="AudioClip__root">${m.nome}</div></div>`:''}</div>
-  ${alvo?`<label class="PropSettingInput__wrap"><input class="PropSettingInput__input" maxlength="3" value="${alvo==='musica'?m.db:ed.original}" onkeydown="if(event.key==='Enter')volume(value)">dB</label>`:''}`); }
-function incluir(id){ ed.musica={nome:E.faixas.find(x=>x.id===id).nome, id, db:0}; desenhar(); }
-lista();
+  <div id="opcoes"></div>
+  <button data-e2e="save_draft_button" aria-disabled="${!!falta}" onclick="gravar()">Salvar rascunho</button>
+  <button data-e2e="post_video_button" onclick="E.publicou=1;guardar()">${d.data?'Agendar':'Publicar'}</button>
+  ${F('janela')?'<div role="dialog" aria-modal="true">Novidade no Studio <button>Entendi</button></div>':''}`);
+  const c=app.querySelector('[contenteditable]'); escrever(c,d.descricao);
+  c.addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); mudar(c,'\n'); }
+    if(e.key==='Backspace'&&getSelection().toString()){ e.preventDefault(); escrever(c,d.descricao=''); } });
+  c.addEventListener('beforeinput',e=>{ if(e.inputType==='insertText'){ e.preventDefault(); mudar(c,F('texto_errado')&&e.data==='a'?'e':e.data); } });
+  quando(); opcoes(); if(processando) setTimeout(()=>detalhes(),200); }
+function mudar(c,t){ escrever(c,d.descricao+=t); }
+function escrever(c,t){ c.innerHTML=t.split('\n').map(()=>'<div data-block="true"></div>').join('');
+  t.split('\n').forEach((l,i)=>c.children[i].textContent=l); app.querySelector('.word-count').textContent=t.length+'/4000'; }
+function opcoes(){ const o=document.getElementById('opcoes'); if(!o) return; o.innerHTML=`
+  <div><b>Divulgue o conteúdo da publicação</b><div data-e2e="disclose_content_container">${chave('divulgacao')}</div>
+  ${d.divulgacao?['sua:Sua marca','marca:Conteúdo de marca'].map(x=>x.split(':')).map(([n,r])=>`<div class="text-container"><label class="Checkbox__root"><input type="checkbox" ${d[n]?'checked':''} onclick="trocar('${n}')"></label><span>${r}</span></div>`).join(''):''}</div>
+  ${o.dataset.mais?`<div data-e2e="aigc_container">Conteúdo gerado por IA${chave('ia')}</div>
+  <div><p>Controle de público</p><div class="jsx switchWrapper-abc">${chave('adulto')}</div></div>
+  <button>Exibir menos</button>`:`<button onclick="this.parentElement.dataset.mais=1;opcoes()">Exibir mais</button>`}
+  <h3>Verificações</h3><div class="copyright-check"><p>Verificação de direitos autorais de música</p>${chave('vm')}<p>${situacao.vm||(d.vm&&atual!==null?'Nenhum problema encontrado.':'')}</p></div>
+  <div class="headline-switch"><p>verificação de conteúdo simples</p>${chave('vc')}<p>${situacao.vc||(d.vc&&atual!==null?'Nenhum problema encontrado.':'')}</p></div>`; }
+const doisDig = n => String(n).padStart(2,'0');
+function quando(){ const q=document.getElementById('quando'); if(!q) return; const p=d.data&&d.data.split('-').map(Number);
+  let grade=''; if(cal){ const n=new Date(cal.a,cal.m,0).getDate(), v=new Date(cal.a,cal.m-1,1).getDay(), ant=new Date(cal.a,cal.m-1,0).getDate();
+    const cel=[...Array(v)].map((_,i)=>`<span aria-disabled="true">${ant-v+1+i}</span>`).concat([...Array(n)].map((_,i)=>`<span onclick="d.data='${cal.a}-${doisDig(cal.m)}-${doisDig(i+1)}';cal=null;quando()">${i+1}</span>`));
+    grade=`<div><div><button onclick="mes(-1)">${'‹'}</button><span>${MESES[cal.m-1]}</span><span>${cal.a}</span><button onclick="mes(1)">${'›'}</button></div><div class="DatePicker__grid">${cel.join('')}</div></div>`; }
+  const col=(n,passo,i)=>`<div class="col">${[...Array(n)].map((_,k)=>`<div><span onclick="hora(${i},'${doisDig(k*passo)}')">${doisDig(k*passo)}</span></div>`).join('')}</div>`;
+  q.innerHTML=`<div data-e2e="schedule_container"><label><input type="radio" name="q" value="now" ${p?'':'checked'}>Agora</label>
+    <label><input type="radio" name="q" value="schedule" ${p?'checked':''} onclick="programar()">Programar</label></div>
+  ${p?`<button aria-label="Select time" onclick="horas=!horas;quando()"><span class="Picker__value">${d.hora}</span></button>
+  <button aria-label="Select date" onclick="cal=cal?null:{a:${p[0]},m:${p[1]}};quando()"><span class="Picker__value">${p[2]} de ${MESES[p[1]-1].slice(0,3).toLowerCase()} de ${p[0]}</span></button>
+  ${grade}${horas?col(24,1,0)+col(12,5,1):''}`:''}`; }
+function programar(){ const h=new Date(); d.data=`${h.getFullYear()}-${doisDig(h.getMonth()+1)}-${doisDig(h.getDate())}`; d.hora='00:00'; quando(); }
+function mes(n){ cal.m+=n; if(cal.m>12){cal.m=1;cal.a++} if(cal.m<1){cal.m=12;cal.a--} quando(); }
+function hora(i,v){ const h=d.hora.split(':'); h[i]=v; d.hora=h.join(':'); quando(); }
+function editorCapa(){ capaNova=null; const m=n=>`<div class="ImageUpload__root" onclick="this.querySelector('input')?.click()">${n?`<div class="ImageUpload__preview"><img src="data:,${n}"></div>`:''}</div>`;
+  document.getElementById('capa').innerHTML=`<div>${m('')}<input type="file" accept="image/png" style="display:none" onchange="capaNova=files[0].name+Date.now();this.previousElementSibling.innerHTML='<img src=\\'data:,'+capaNova+'\\'>'">
+  <button class="header-button" onclick="document.getElementById('capa').innerHTML=''">Cancelar</button><button class="header-button" onclick="if(!F('capa'))d.capa=capaNova;document.getElementById('capa').innerHTML='';detalhes()">Salvar</button></div>`; }
+function gravar(){ E.salvamentos=(E.salvamentos||0)+1;
+  if(!F('nao_salva')){ if(F('perde_data')) d.data=d.hora=null; if(F('perde_musica')) d.musica=null;
+    if(atual===null) E.itens.unshift({...d,id:String(257251200000+E.salvamentos)}); else E.itens[atual]=d; }
+  guardar(); setTimeout(lista,100); }
+function editor(){ ed=structuredClone(d); alvo=null; aba='voce'; desenhar(true); setTimeout(()=>desenhar(),150); }
+function sairEditor(salvar){ if(salvar) d=ed; detalhes(salvar); }
+function volume(v){ if(F('volume')) return; if(alvo==='musica') ed.musica.db=+v; else ed.original=+v; }
+function desenhar(carregando){ const m=ed.musica, f=aba==='fav'?E.favoritas:[{id:'9',nome:'Loop On Me',tempo:'00:45'}];
+  tela(`<div class="clip-forge-editor-header-right"><button class="Button__root Button__root--type-neutral" onclick="sairEditor(false)">Cancelar</button>
+  <button class="Button__root Button__root--type-primary" onclick="sairEditor(true)">Salvar</button></div>
+  <button role="tab" aria-controls="panel-for_you" aria-selected="${aba==='voce'}">Para você</button>
+  <button role="tab" aria-controls="panel-favorites" aria-selected="${aba==='fav'}" data-state="${aba==='fav'?'active':'inactive'}" onclick="aba='fav';desenhar()">Favoritos</button>
+  <div role="tabpanel" id="${aba==='fav'?'panel-favorites':'panel-for_you'}">${f.map(x=>`<div role="listitem" data-item-id="${x.id}"><div class="MusicPanelMusicItem__container">
+    <div class="MusicPanelMusicItem__infoBasicTitle">${x.nome}</div><div class="MusicPanelMusicItem__infoBasicDesc">${x.tempo} · TikTok</div>
+    <div class="MusicPanelMusicItem__operation"><button onclick="incluir('${x.id}')">${icone('PlusBold')}</button></div></div></div>`).join('')}</div>
+  <div class="tempo"><div class="BaseClip__root" data-anchor-id="first-video-clip" style="top:0;width:400px" onclick="alvo='original';desenhar()"><div class="VideoClip__root">
+    ${carregando?'<i class="VideoClip__loading"></i>':'<div class="VideoClip__thumbnailContainer"><div style="background-image:url(data:,x)"></div></div>'}</div></div>
+  ${m&&!carregando?`<div class="BaseClip__root" style="top:40px;width:${F('musica_longa')?700:400}px" onclick="alvo='musica';desenhar()"><div class="AudioClip__root">${m.nome}</div></div>`:''}</div>
+  ${alvo?`<label><input class="PropSettingInput__input" maxlength="3" value="${alvo==='musica'?m.db:ed.original}" onkeydown="if(event.key===(F('so_tab')?'Tab':'Enter'))volume(value)">dB</label>
+   <input class="PropSettingInput__input" maxlength="5" value="0.0">`:''}`); }
+function incluir(id){ const x=E.favoritas.find(x=>x.id===id)||{id,nome:'intrusa'}; ed.musica={nome:x.nome,id,db:0}; desenhar(); }
+({rascunhos:lista, publicacoes, upload}[tab] || lista)();
 </script>

@@ -9,12 +9,10 @@ import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
-from unittest import mock
 
 AQUI = Path(__file__).resolve().parent
 sys.path.insert(0, str(AQUI.parent))
 import abu  # noqa: E402
-import assistente  # noqa: E402
 import preparo as p  # noqa: E402
 
 AGORA = datetime(2027, 1, 3, 9, 0, tzinfo=p.BRASILIA)
@@ -92,6 +90,8 @@ class Preparo(unittest.TestCase):
         self.cfg = json.loads((AQUI.parent / "config.exemplo.json").read_text(encoding="utf-8"))
         self.cfg["contas"] = {"@teste": {}, "@outra": {}}
         self.cfg["regras"]["disco_minimo_gib"] = 0
+        self.campanhas = self.cfg["regras"]["hashtags_obrigatorias"]
+        self.cfg["regras"]["hashtags_obrigatorias"] = [{"tag": "#TikTokShopVerao"}]
         self.ordem = {
             "ordem_id": "T-1", "tipo": "INCLUSAO", "conta": "@teste", "slot": "2027-01-03T18:00", "sku": "061",
             "produto": "Cola Epóxi 20g", "pasta": str(self.pasta), "modo": "PILOTO", "gravar": True,
@@ -288,19 +288,59 @@ class Preparo(unittest.TestCase):
         registro = diario.registros()[0]
         self.assertEqual((registro["contagem_antes"], len(registro["historico"])), (10, 2))
 
-    def test_assistente(self):
-        def responder(*respostas):
-            with mock.patch("builtins.input", side_effect=respostas), mock.patch("builtins.print"):
-                return assistente.montar(AGORA)
-        slot = "03/01/2027 18:00"
-        ordem = responder("9", "1", "nada", f'"{self.pasta}"', "amanhã", slot, "257251100003", "", "s", "S")
-        self.assertEqual((ordem["tipo"], ordem["gravar"], ordem["sku"], ordem["conta"]), ("REVISAO", False, "061", "@teste"))
-        self.assertEqual(p.preparar(ordem, self.cfg, AGORA)["descricao"], DESCRICAO)
-        ordem = responder("2", str(self.pasta), slot, "S", "S")
-        self.assertTrue(p.preparar(ordem, self.cfg, AGORA)["gravar"])
-        self.assertIsNone(responder("2", str(self.pasta), slot, "S", "N"))
-        with mock.patch("sys.stdin.isatty", return_value=False, create=True):
-            self.assertEqual(assistente.main(), 2)
+    def test_formato_novo_e_produto_sem_sku(self):
+        nova = """=== FICHA DO SLOT — SGP 3.0 (GRADE REGULAR / PRODUTO) ===
+Conta: @teste
+Modo: GRADE_REGULAR_STUDIO_WEB
+Produto: Cola Epóxi 20g
+SKU: 061
+Versão: V2 — Outra
+Data Alvo: Sex 01/01 · 08h30
+
+--- LEGENDA OFICIAL ---
+Cola que resolve pequenos reparos em casa.
+
+#TikTokShopVerao #Viral #ShopBR #Reparos #Casa
+
+--- ROTEIRO COMPLETO DE LOCUÇÃO ---
+Texto falado.
+"""
+        self.ficha(nova)
+        self.assertEqual(self.preparar(versao="V2")["descricao"], DESCRICAO)
+        self.recusa("ELEGIBILIDADE_DIVERGENTE", "indica o SKU 061", sku="SEM_SKU", versao="V2")
+        outra = self.pasta.with_name("SLOT_02_10h30_COLA_V2")
+        self.pasta.rename(outra)
+        self.pasta = outra
+        self.ficha(nova.replace("SKU: 061\n", ""))
+        plano = self.preparar(sku="SEM_SKU", versao="V2", pasta=str(outra))
+        self.assertEqual(plano["sku"], "SEM_SKU_colaepoxi20g")
+        self.recusa("ELEGIBILIDADE_DIVERGENTE", "nem a ficha", sku="061", versao="V2", pasta=str(outra))
+        self.ficha(nova.replace("#Casa\n", "#Casa e mais\n"))
+        self.recusa("ERRO", "hashtags", versao="V2", pasta=str(outra))
+
+    def test_troca_de_campanha(self):
+        self.cfg["regras"]["hashtags_obrigatorias"] = self.campanhas
+        self.preparar(slot="2027-01-03T18:00")
+        self.recusa("ERRO", "#TikTokShopBRLiquidaAnoNovo", slot="2027-01-04T09:00")
+
+    def test_dispensa_de_48h(self):
+        diario, plano = p.Diario(self.raiz), self.preparar()
+        diario.anotar(plano, "FECHAMENTO", codigos=["RASCUNHO_SALVO"])
+        outro = {**plano, "ordem_id": "T-2", "mp4_sha256": "x", "programar_para": "2027-01-04T18:00:00-03:00",
+                 "slot": "2027-01-04T18:00:00-03:00"}
+        with self.assertRaisesRegex(p.Recusa, "48 h"):
+            diario.conferir(outro)
+        diario.conferir({**outro, "dispensa_48h": "titular"})
+
+    def test_revisao_de_musica_nao_barra_por_ficha_antiga(self):
+        self.ficha(FICHA_NOVA.replace("#Reparos", "#TikTokShopNatal"))
+        plano = self.preparar(tipo="REVISAO", draft_id="257269756420", correcoes=["musica"])
+        self.assertTrue(any("hashtag vedada" in a for a in plano["avisos"]))
+        self.recusa("ERRO", "hashtag vedada", tipo="REVISAO", draft_id="257269756420", correcoes=["descricao"])
+
+    def test_gate_reprovado_vira_aviso(self):
+        self.auditoria(gates={"G4_CAPA": "FAIL", "G1": {"status": "PASS"}, "G2": {"status": "FAIL"}})
+        self.assertTrue(any("G4_CAPA, G2" in a for a in self.preparar()["avisos"]))
 
     def test_termo_pausado_no_proprio_texto(self):
         self.cfg["contas"]["@teste"] = {"pausados": ["Cola que"]}

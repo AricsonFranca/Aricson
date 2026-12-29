@@ -27,7 +27,17 @@ A revisão de um rascunho existente faz só o que estiver em `correcoes`.
     python abu.py entrar --conta "@sua_conta"
     python assistente.py
 
-O assistente pergunta a pasta do slot e o horário. Comece pelo ensaio em um rascunho que já existe: nada é salvo.
+O assistente lê `lista.json`, pergunta a conta e oferece: ensaio em um rascunho que já existe (nada é salvo), um item
+ou todos os itens abertos, em ordem de horário. As perguntas vêm antes; depois ele segue sozinho e grava uma tabela
+por conta (`relatorios/TABELA_...csv`). Se algo parar a conta, ele explica e só libera com a sua confirmação.
+
+Cada item de `lista.json` tem `nome` e `ordem` (como em `ordem.exemplo.json`, sem `elegibilidade`) e pode ter:
+
+- `texto_proposto` (`texto` e `hashtags`) e `motivo_do_texto`: só valem se o titular aprovar na hora;
+- `perguntas`: cada `texto` precisa de um S; `campo` pode registrar `dispensa_48h` ou `dispensas` (com `lista`);
+- `parado`: motivo que deixa o item fora.
+
+Produto sem número: `"sku": "SEM_SKU"`. O robô o reconhece pelo nome, desde que ficha, pasta e auditoria não tenham número.
 
 ## Comandos
 

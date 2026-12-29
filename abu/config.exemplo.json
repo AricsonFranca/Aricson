@@ -63,7 +63,13 @@
     "hashtags_obrigatorias": [
       {
         "tag": "#TikTokShopVerao",
-        "de": "2026-12-22"
+        "de": "2026-12-22",
+        "ate": "2027-01-03"
+      },
+      {
+        "tag": "#TikTokShopBRLiquidaAnoNovo",
+        "de": "2027-01-04",
+        "ate": "2027-01-10"
       }
     ],
     "hashtags_vedadas": [

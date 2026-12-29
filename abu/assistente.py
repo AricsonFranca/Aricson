@@ -1,24 +1,32 @@
-"""Assistente do teste acompanhado: faz as perguntas ao titular, monta a ordem e chama o ABU.
+"""Assistente do ABU: mostra a lista de itens, faz as perguntas ao titular e executa um por um.
 
 Só funciona com uma pessoa no teclado. A fila do ALADIN não usa este arquivo: lá, quem cria e
-autoriza a ordem é o próprio ALADIN.
+autoriza a ordem é o próprio ALADIN. A lista fica em lista.json (modelo no LEIA_ME).
 """
+import contextlib
+import csv
+import io
 import json
 import os
 import re
 import sys
-from datetime import datetime
+import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import abu
 import preparo
 
 CORRECOES_DO_ENSAIO = ["descricao", "capa", "musica", "volume", "marcacoes", "horario"]
+TROCADO = "arquivo diferente do que foi auditado"
+SEM_VERIFICACAO = {"LIMITE_10_DIA_ATINGIDO", "NAO_CONCLUIDA_NO_PRAZO", "ERRO_APOS_RETENTATIVA"}
+COLUNAS = ["Data/Hora", "SKU", "Produto", "ID do rascunho", "Texto/hashtags", "Capa", "Marcações", "Verif. música",
+           "Verif. conteúdo", "Faixa", "Música dB", "Original dB", "Situação", "Falta conferir", "Rascunhos na conta"]
 
 
 def pergunta(texto, valido, erro):
     while True:
-        resposta = input(texto).strip().strip('"')
+        resposta = input(texto).strip()
         if valido(resposta):
             return resposta
         print(f"  {erro}")
@@ -28,67 +36,294 @@ def sim(texto):
     return pergunta(f"{texto} (S/N) ", lambda r: r.upper() in ("S", "N"), "Responda S ou N").upper() == "S"
 
 
-def quando(texto):
+def escolha(texto, opcoes):
+    return pergunta(texto, lambda r: r in opcoes, f"Digite um destes: {', '.join(opcoes)}")
+
+
+def chamar(*argumentos):
+    """Roda um comando do ABU e devolve (resposta, código), sem encher a tela com o relatório técnico."""
+    saida, erros = (io.TextIOWrapper(io.BytesIO(), encoding="utf-8", write_through=True) for _ in "12")
+    with contextlib.redirect_stdout(saida), contextlib.redirect_stderr(erros):
+        codigo = abu.main(list(argumentos))
+    texto, motivo = (s.buffer.getvalue().decode("ascii", "replace") for s in (saida, erros))
     try:
-        return datetime.strptime(texto, "%d/%m/%Y %H:%M")
-    except ValueError:
-        return None
+        return json.loads(texto), codigo
+    except ValueError:  # as paradas vêm como texto, com os acentos em código
+        return {"motivos": [(motivo or texto).strip().encode("ascii", "replace").decode("unicode_escape") or "sem resposta"]}, codigo
 
 
-def montar(agora):
-    """Devolve a ordem, ou None se o titular não confirmou a elegibilidade."""
-    ensaio = pergunta("\n1 = Ensaiar em um rascunho que já existe (nada é salvo)\n2 = Incluir um rascunho novo (salva como "
-                      "rascunho)\nEscolha: ", lambda r: r in ("1", "2"), "Digite 1 ou 2") == "1"
-    pasta = Path(pergunta("Pasta do slot (copie o caminho e cole aqui): ",
-                          lambda r: (Path(r) / preparo.FICHA).is_file(), f"Não achei {preparo.FICHA} nessa pasta"))
-    ficha = preparo.ler_ficha((pasta / preparo.FICHA).read_text(encoding="utf-8"))
-    na_pasta = re.search(r"SKU[_ -]*(\d{1,4})(?!\d)", pasta.name, re.I)
-    ordem = {
-        "ordem_id": f"TESTE-{agora:%Y%m%d-%H%M%S}", "tipo": "REVISAO" if ensaio else "INCLUSAO", "modo": "PILOTO",
-        "gravar": not ensaio, "conta": ficha["conta"], "produto": ficha["produto"], "pasta": str(pasta),
-        "sku": ficha["sku"] or (na_pasta.group(1) if na_pasta else ""),
-        "versao": ficha["versao"] or preparo.versao_normal(pasta.name) or ""}
-    print(f"\n  Conta: {ordem['conta']}\n  Produto: {ordem['produto']}\n  SKU: {ordem['sku']} {ordem['versao']}\n")
-    ordem["slot"] = quando(pergunta("Data e hora do slot (exemplo 03/01/2027 18:00): ", quando,
-                                    "Use dia/mês/ano hora:minuto")).isoformat()
-    if ensaio:
-        ordem["draft_id"] = pergunta("ID do rascunho (o número no endereço, com ele aberto): ",
-                                     lambda r: re.fullmatch(r"\d{10,20}", r), "O ID tem só números")
-        ordem["correcoes"] = CORRECOES_DO_ENSAIO
-        trecho = input("Se o texto do rascunho for diferente do da ficha, cole o começo dele (senão, Enter): ").strip()
-        ordem.update({"trecho_atual": trecho} if trecho else {})
-    if not (sim("Este item está liberado para esta conta (Gate 0)?") and sim("O estoque foi conferido?")):
-        return None
-    ordem["elegibilidade"] = {"g0_liberado": True, "estoque_ok": True, "aprovado_por": "titular, no teste acompanhado",
-                              "aprovado_em": agora.isoformat(timespec="minutes"), "fonte": "resposta no teclado"}
+def pendentes(lista, diario, conta):
+    """Devolve (itens a fazer, itens que só o titular pode conferir).
+
+    Rascunho já salvo nunca é incluído de novo: se ficou faltando algo, volta como revisão só do que faltou."""
+    ultimo, itens, manuais = {}, [], []
+    for r in sorted(diario.registros(), key=lambda r: r["historico"][-1]["em"]):
+        if r["conta"] == conta and {"RASCUNHO_SALVO", "CONFERIDO_SEM_MUDANCA"} & set(r.get("codigos", [])):
+            ultimo[re.sub(r"_\d{8}-\d{6}$", "", r["ordem_id"]).removesuffix("_FALTA")] = r
+    for item in lista:
+        ordem = item["ordem"]
+        if ordem["conta"] != conta:
+            continue
+        r = ultimo.get(ordem["ordem_id"])
+        if not r:
+            itens.append(item)
+            continue
+        codigos = set(r["codigos"])
+        falta = set(preparo.CORRECOES) - {"capa"} if "ERRO" in codigos else set()
+        if "PENDENTE_MUSICA_HUMANA" in codigos:
+            falta |= {"musica", "volume"}
+        if SEM_VERIFICACAO & codigos:
+            falta |= {"verificacoes"}
+        ident = ordem.get("draft_id") or (r.get("relatorio") or {}).get("draft_id")
+        if r.get("conclusao_do_titular") or falta and not ident:
+            manuais.append(item)
+        elif falta and ordem["tipo"] == "REVISAO":  # nunca mexe no que a ordem original não mandou
+            falta = falta & {*ordem["correcoes"], "verificacoes"}
+            if falta:
+                itens.append({**item, "ordem": {**ordem, "correcoes": sorted(falta)}})
+        elif falta:
+            texto = r["descricao"]
+            itens.append({"nome": f"{item['nome']} — completar: {', '.join(sorted(falta))}", "ordem": {
+                **ordem, "ordem_id": f"{ordem['ordem_id']}_FALTA", "tipo": "REVISAO", "draft_id": ident,
+                "correcoes": sorted(falta), "trecho_atual": [texto], "legenda_aprovada": separar(texto, "texto já salvo pelo ABU"),
+                "mp4_sha256": r["mp4_sha256"], "capa_sha256": r["capa_sha256"], "dispensas": r.get("dispensas") or []}})
+    return itens, manuais
+
+
+def separar(texto, aprovado_em):
+    """Descrição inteira -> legenda e hashtags, no formato de legenda_aprovada."""
+    return {"texto": texto.split("#")[0].strip(), "hashtags": re.findall(r"#\w+", texto), "aprovado_em": aprovado_em}
+
+
+def destravar(diario, conta):
+    """Mostra o que ficou parado e só libera com a confirmação do titular. False: continua parado."""
+    for r in diario.registros():
+        if r["conta"] == conta and r["fase"] != "FECHAMENTO":
+            print(f"\nUma execução foi interrompida: {r['produto']} ({r['slot'][:16].replace('T', ' ')}).")
+            if not sim("Você já olhou os Rascunhos no TikTok para saber se esse item foi salvo?"):
+                return False
+            # A revisão interrompida volta para a lista: repetir é seguro, porque ela só corrige o que estiver diferente.
+            existe = r["tipo"] == "INCLUSAO" and sim("O rascunho desse item está lá?")
+            diario.concluir(r["ordem_id"], existe, "conferido pelo titular no assistente")
+    for tipo in ("INCLUSAO", "REVISAO"):
+        trava = diario.motivo_da_trava(conta, tipo)
+        if trava:
+            print(f"\nO robô parou da última vez: {trava}")
+            if not sim("Você já conferiu e quer liberar esta conta para continuar?"):
+                return False
+            diario.liberar(conta, tipo, "liberado pelo titular no assistente")
+    return True
+
+
+def linha(item):
+    quando = datetime.fromisoformat(item["ordem"]["slot"])
+    acao = "novo" if item["ordem"]["tipo"] == "INCLUSAO" else "já está nos rascunhos"
+    return f"{quando:%d/%m %H:%M}  {item['nome']}  [{acao}]"
+
+
+def confirmar(item):
+    """Faz as perguntas próprias do item. Devolve a ordem pronta, ou None se o titular não confirmou."""
+    ordem = json.loads(json.dumps(item["ordem"]))
+    agora = datetime.now(preparo.BRASILIA).isoformat(timespec="minutes")
+    if item.get("texto_proposto"):
+        texto = item["texto_proposto"]
+        print(f"\n{linha(item)}\n  Motivo da troca do texto: {item['motivo_do_texto']}\n  Texto proposto:\n\n    {texto['texto']}\n\n"
+              f"    {' '.join(texto['hashtags'])}\n")
+        if not sim("Aprova este texto?"):
+            return None
+        ordem["legenda_aprovada"] = {**texto, "aprovado_em": agora}
+    for questao in item.get("perguntas", []):
+        if not sim(f"\n{linha(item)}\n  {questao['texto']}"):
+            return None
+        if questao.get("campo") == "dispensa_48h":
+            ordem["dispensa_48h"] = f"titular, no assistente, {agora}"
+        elif questao.get("campo") == "dispensas":
+            ordem["dispensas"] = [{"sku": ordem["sku"], "conta": ordem["conta"], "lista": questao["lista"],
+                                   "registro": f"titular, no assistente, {agora}"}]
     return ordem
 
 
+def conferir(ordem, pasta_dados, ensaio=False):
+    """Confere a pasta e os arquivos, sem abrir o navegador. Devolve (ordem pronta, relatório, código de saída)."""
+    ordem = {**ordem, "ordem_id": f"{ordem['ordem_id']}{'_ENSAIO' if ensaio else ''}_{datetime.now():%Y%m%d-%H%M%S}"}
+    if ensaio:  # outro dia e outra hora, para o calendário e a lista de horas também serem testados
+        # O texto do ensaio é o que o rascunho já tem ou o da ficha; nada é gravado.
+        texto = (ordem.get("trecho_atual") or [""])[0]
+        if not texto:
+            try:
+                ficha = preparo.ler_ficha((Path(ordem["pasta"]) / preparo.FICHA).read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, preparo.Recusa) as erro:
+                return ordem, {"motivos": [f"Não consegui ler a ficha. O Google Drive está aberto? {erro}"]}, 1
+            texto = preparo.montar_descricao(ficha["legenda"], ficha["hashtags"])
+        ordem["legenda_aprovada"] = separar(texto, "ensaio, sem gravação")
+        slot = datetime.fromisoformat(ordem["slot"]) + timedelta(days=1, hours=1)
+        ordem.update(gravar=False, modo="PILOTO", correcoes=CORRECOES_DO_ENSAIO, slot=slot.isoformat())
+    arquivo = pasta_dados / "ordens" / f"{ordem['ordem_id']}.json"
+    preparo.gravar_json(arquivo, ordem)
+    resposta, codigo = chamar("conferir", "--arquivo", str(arquivo))
+    if codigo and all(TROCADO in m for m in resposta["motivos"]):
+        print("  O vídeo ou a capa mudou depois da auditoria da pasta.")
+        if sim("  Os arquivos que estão na pasta agora são os finais, aprovados por você?"):
+            pasta = Path(ordem["pasta"])
+            ordem.update(mp4_sha256=preparo.sha256(pasta / preparo.VIDEO), capa_sha256=preparo.sha256(pasta / preparo.CAPA))
+            preparo.gravar_json(arquivo, ordem)
+            resposta, codigo = chamar("conferir", "--arquivo", str(arquivo))
+    return ordem, resposta, codigo
+
+
+def executar(ordem, pasta_dados):
+    """Executa um item já conferido. Devolve (relatório, código de saída)."""
+    if ordem["gravar"]:
+        ordem["modo"] = "LOTE" if abu.provado(pasta_dados / "homologacao.json", ordem["conta"], ordem["tipo"],
+                                              ordem.get("correcoes"), abu.pacote_sha256()) else "PILOTO"
+    arquivo = pasta_dados / "ordens" / f"{ordem['ordem_id']}.json"
+    preparo.gravar_json(arquivo, ordem)
+    return chamar("executar", "--arquivo", str(arquivo))
+
+
+def contar(relatorio, codigo, ensaio):
+    """Resumo em linguagem simples. Nunca diz que deu certo sem listar o que falta."""
+    if codigo:
+        erro = relatorio.get("erro") or {}
+        motivos = relatorio.get("motivos") or [f"{erro.get('motivo', 'veja o relatório')} (etapa: {erro.get('etapa', '?')})"]
+        print("  PAROU: " + "; ".join(motivos))
+        return
+    print("  Ensaio terminado, nada foi salvo." if ensaio else f"  Rascunho conferido no TikTok (ID {relatorio.get('draft_id')}).")
+    if relatorio["pendencias"]:
+        print("  Falta você conferir:")
+    for texto in relatorio["pendencias"]:
+        print(f"   - {texto}")
+    for texto in relatorio["avisos"]:
+        print(f"   · aviso: {texto}")
+
+
+def tabela(relatorio):
+    """Uma linha do relatório final, no formato pedido pelo titular."""
+    estado = relatorio.get("estado_depois") or relatorio.get("estado_antes") or {}
+    musica, verif = relatorio.get("musica") or {}, relatorio.get("verificacoes") or {}
+    codigos = relatorio.get("codigos") or [relatorio.get("situacao", "ERRO")]
+    data, erro = estado.get("data"), (relatorio.get("erro") or {}).get("motivo")
+    certas = estado and all(estado.get(n) == v for n, v in abu.Execucao.marcacoes().items())
+    ruim = {"DESCRICAO_DIFERENTE", "ERRO"} & set(codigos)
+    return dict(zip(COLUNAS, [
+        f"{data[2]:02}/{data[1]:02}/{data[0]} {estado.get('hora')}" if data else "sem data", relatorio.get("sku"),
+        relatorio.get("produto"), relatorio.get("draft_id"), "" if not estado else "conferir" if ruim else "OK",
+        "presente" if estado.get("capa") else "", "OK" if certas else "conferir" if estado else "",
+        (verif.get("verificar_musica") or {}).get("resultado"), (verif.get("verificar_conteudo") or {}).get("resultado"),
+        musica.get("titulo") or musica.get("barra"), musica.get("musica_db"), musica.get("original_db"),
+        " + ".join(codigos), "; ".join([*relatorio.get("motivos", []), *([erro] if erro else []),
+                                        *relatorio.get("pendencias", [])]),
+        f"{relatorio.get('contagem_depois', relatorio.get('contagem_antes', '?'))}/50"]))
+
+
+def gravar_tabela(destino, relatorios):
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with open(destino, "w", encoding="utf-8-sig", newline="") as arquivo:
+            escritor = csv.DictWriter(arquivo, COLUNAS, delimiter=";")
+            escritor.writeheader()
+            escritor.writerows(map(tabela, relatorios))
+    except PermissionError:  # aberta no Excel: a próxima gravação leva tudo
+        print("  A tabela está aberta em outro programa. Feche-a para ela ser atualizada.")
+
+
+def mostrar_na_tela():
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
 def main():
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+    if not mostrar_na_tela():
         print("PARADO: o assistente precisa de uma pessoa no teclado", file=sys.stderr)
         return 2
-    try:
-        ordem = montar(datetime.now(preparo.BRASILIA))
-    except (preparo.Recusa, UnicodeDecodeError) as erro:
-        print(f"Ficha com problema: {erro}")
-        return 1
-    if not ordem:
-        print("Item não confirmado. Nada foi feito.")
-        return 1
     config = json.loads((abu.PASTA / "config.json").read_text(encoding="utf-8"))
-    arquivo = Path(os.path.expandvars(config["pasta_dados"])) / "ordens" / f"{ordem['ordem_id']}.json"
-    preparo.gravar_json(arquivo, ordem)
-    print("\n=== Conferência dos arquivos ===")
-    if abu.main(["conferir", "--arquivo", str(arquivo)]):
-        print("\nO item não passou na conferência. Nada foi feito no TikTok.")
+    lista = preparo.ler_json(abu.PASTA / "lista.json") or []
+    pasta_dados = Path(os.path.expandvars(config["pasta_dados"]))
+    diario = preparo.Diario(pasta_dados)
+    contas = list(config["contas"])
+    for n, conta in enumerate(contas, 1):
+        print(f"{n} = {conta}")
+    conta = contas[int(escolha("Qual conta? ", [str(n) for n in range(1, len(contas) + 1)])) - 1]
+    if not destravar(diario, conta):
+        print("Nada foi feito. Confira no TikTok e abra de novo.")
         return 1
-    if not sim("\nO texto acima está certo? Abrir o navegador agora?"):
+    agora = datetime.now(preparo.BRASILIA)
+    itens, manuais = pendentes(lista, diario, conta)
+    itens.sort(key=lambda i: i["ordem"]["slot"])
+    for i in manuais:
+        print(f"  confira você no TikTok, o robô não sabe se ficou completo: {linha(i)}")
+    vencidos = [i for i in itens if preparo.hora_de_brasilia(i["ordem"]["slot"]) < agora + timedelta(minutes=25)]
+    itens = [i for i in itens if i not in vencidos]
+    for i in vencidos:
+        print(f"  horário já passou, fora da lista: {linha(i)}")
+    if not itens:
+        print("Não há itens para o robô fazer nesta conta.")
+        return 0
+
+    modo = escolha("\n1 = ENSAIO em um rascunho que já existe (nada é salvo)\n2 = Fazer UM item\n"
+                   "3 = Fazer TODOS os itens abertos, em ordem de horário\nEscolha: ", ["1", "2", "3"])
+    abertos = [i for i in itens if modo != "1" or i["ordem"]["tipo"] == "REVISAO"]
+    if not abertos:
+        print("Nenhum rascunho desta conta está na lista para ensaio.")
         return 1
-    saida = abu.main(["executar", "--arquivo", str(arquivo)])
-    print("\nTudo certo. Confira o rascunho no TikTok." if not saida else
-          "\nO robô parou. Envie o texto acima e as imagens da pasta 'evidencias'.")
-    return saida
+    print()
+    for n, item in enumerate(abertos, 1):
+        print(f"{n:3} = {linha(item)}" + (f"\n        PARADO: {item['parado']}" if item.get("parado") else ""))
+    if modo != "3":
+        abertos = [abertos[int(escolha("\nQual item? ", [str(n) for n in range(1, len(abertos) + 1)])) - 1]]
+    abertos = [i for i in abertos if not i.get("parado")]
+
+    # Todas as perguntas vêm antes; depois o robô segue sozinho.
+    if modo == "1":
+        trabalho = [(i, dict(i["ordem"])) for i in abertos]
+    else:
+        trabalho = [(i, confirmar(i)) for i in abertos]
+        for i, ordem in trabalho:
+            if not ordem:
+                print(f"  fica de fora: {linha(i)}")
+        trabalho = [(i, ordem) for i, ordem in trabalho if ordem]
+    if not trabalho:
+        print("Nenhum item para fazer.")
+        return 1
+    print("\nVou fazer:")
+    for item, _ in trabalho:
+        print(f"  {linha(item)}")
+    if not (sim("\nTodos estão liberados para esta conta (Gate 0) e aprovados por você?") and sim("O estoque de todos foi conferido?")):
+        print("Itens não confirmados. Nada foi feito.")
+        return 1
+    aprovacao = {"g0_liberado": True, "estoque_ok": True, "aprovado_por": "titular, no assistente",
+                 "aprovado_em": agora.isoformat(timespec="minutes"), "fonte": "resposta no teclado"}
+    relatorios, prontos, codigo = [], [], 0
+    print("\nConferindo as pastas e os arquivos. Pode demorar se o Drive ainda precisar baixar os vídeos.")
+    for item, ordem in trabalho:
+        print(f"\n{linha(item)}")
+        ordem, relatorio, codigo = conferir({**ordem, "elegibilidade": aprovacao}, pasta_dados, ensaio=modo == "1")
+        if codigo:
+            contar(relatorio, codigo, modo == "1")
+            relatorios.append({"sku": ordem["sku"], "produto": ordem["produto"], **relatorio})
+        else:
+            print("  pronto")
+            prontos.append((item, ordem))
+    destino = pasta_dados / "relatorios" / f"TABELA_{conta.lstrip('@')}_{agora:%Y%m%d_%H%M%S}.csv"
+    if prontos:
+        print("\nAgora é com o robô. Deixe o notebook ligado na tomada e não use a janela do navegador até o fim.")
+    for n, (item, ordem) in enumerate(prontos, 1):
+        print(f"\n[{n}/{len(prontos)}] {linha(item)}")
+        relatorio, codigo = executar(ordem, pasta_dados)
+        contar(relatorio, codigo, modo == "1")
+        relatorios.append({"sku": ordem["sku"], "produto": ordem["produto"], **relatorio})
+        if modo != "1":
+            gravar_tabela(destino, relatorios)  # a cada item, para não se perder se algo interromper
+        if codigo == 2:
+            print("\nO robô parou esta conta. Nenhum outro item será feito até você conferir.")
+            break
+        time.sleep(3)
+    if modo != "1":
+        gravar_tabela(destino, relatorios)
+        print(f"\nTabela para abrir no Excel: {destino}")
+    print(f"Fotos de cada passo: {pasta_dados / 'evidencias'}")
+    if any(r.get("erro") or r.get("motivos") for r in relatorios) and hasattr(os, "startfile"):
+        os.startfile(pasta_dados / "evidencias") if (pasta_dados / "evidencias").is_dir() else None
+    return codigo
 
 
 if __name__ == "__main__":

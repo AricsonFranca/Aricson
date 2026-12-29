@@ -17,6 +17,7 @@ from pathlib import Path
 BRASILIA = timezone(timedelta(hours=-3))  # sem horário de verão desde 2019
 VIDEO, CAPA, FICHA, AUDITORIA = "VIDEO_OFICIAL.mp4", "CAPA.png", "FICHA_DO_SLOT.txt", "AUDITORIA_10_GATES.json"
 INCLUSAO, REVISAO = "INCLUSAO", "REVISAO"
+SEM_SKU = "SEM_SKU"  # na ordem: o produto não tem número; ficha, pasta e auditoria também não podem ter
 NAO_ENVIADO = "NAO_ENVIADO"  # fechamento de tentativa que comprovadamente não criou rascunho
 LIMITE_DESCRICAO = 4000
 CORRECOES = {"descricao", "capa", "horario", "marcacoes", "verificacoes", "musica", "volume"}
@@ -74,6 +75,11 @@ def sku_normal(texto):
     return achado.group(1).zfill(3) if achado else None
 
 
+def sku_do_item(sku, produto):
+    """Produto sem número de SKU é identificado pelo nome, para valer nas mesmas conferências."""
+    return sku_normal(sku) or f"SEM_SKU_{so_letras(produto)[:40]}"
+
+
 def versao_normal(texto):
     achado = re.search(r"(?<![A-Za-z0-9])V(\d{1,2})(?!\d)", str(texto or ""), re.I)
     return f"V{int(achado.group(1))}" if achado else None
@@ -89,7 +95,7 @@ def sha256(caminho):
 
 # --- ficha do slot ----------------------------------------------------------
 def ler_ficha(texto):
-    """Aceita os três formatos em uso em dezembro de 2026."""
+    """Aceita os quatro formatos em uso em dezembro de 2026 e janeiro de 2027."""
     texto = texto.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     blocos, atual = {"": []}, ""
     for linha in texto.split("\n"):
@@ -116,14 +122,24 @@ def ler_ficha(texto):
             if nome in campos and campos[nome] != valor.strip():
                 raise Recusa("ERRO", f"A ficha repete o campo {nome!r} com valores diferentes")
             campos[nome] = valor.strip()
-    sku = campos.get("sku identificador", "")
+    sku = campos.get("sku identificador") or campos.get("sku") or ""
+    legenda = bloco("texto de publicacao", "legenda oficial")
+    if any(nome.startswith("hashtags oficiais") for nome in blocos):
+        hashtags = bloco("hashtags oficiais").split()
+    else:  # formato novo: as hashtags são a última linha da própria legenda
+        legenda, _, ultima = legenda.rpartition("\n")
+        legenda, hashtags = legenda.strip(), ultima.split()
+        if not all(h.startswith("#") for h in hashtags):
+            raise Recusa("ERRO", "A ficha não traz a linha de hashtags")
+    modo = campos.get("modo de entrega") or campos.get("modo")
+    grade_web = modo == "GRADE_REGULAR_STUDIO_WEB" or "studio web (grade regular)" in simples(texto)
     return {
-        "conta": campos.get("conta tiktok", ""), "produto": campos.get("produto", ""),
-        "modo": campos.get("modo de entrega"), "sku": sku_normal(sku),
-        "versao": versao_normal(sku) or versao_normal(campos.get("versao / angulo")),
-        "data_slot": campos.get("data / slot"),
-        "legenda": bloco("texto de publicacao", "legenda oficial"), "hashtags": bloco("hashtags oficiais").split(),
-        "grade_web": "studio web (grade regular)" in simples(texto), "app": "alocacao_direta_app" in simples(texto)}
+        "conta": campos.get("conta tiktok") or campos.get("conta") or "", "produto": campos.get("produto", ""),
+        "modo": None if modo == "GRADE_REGULAR_STUDIO_WEB" else modo, "sku": sku_normal(sku),
+        "versao": versao_normal(sku) or versao_normal(campos.get("versao / angulo") or campos.get("versao")),
+        "data_slot": campos.get("data / slot") or campos.get("data alvo"),
+        "legenda": legenda, "hashtags": hashtags,
+        "grade_web": grade_web, "app": "alocacao_direta_app" in simples(texto)}
 
 
 def montar_descricao(legenda, hashtags):
@@ -267,8 +283,11 @@ def validar_ordem(ordem, contas):
             erros.append(f"o campo {campo!r} é obrigatório e precisa ser texto")
     if not isinstance(ordem.get("elegibilidade"), dict):
         erros.append("falta o registro 'elegibilidade'")
-    if not isinstance(ordem.get("trecho_atual", ""), str):
-        erros.append("trecho_atual precisa ser texto")
+    trechos = ordem.get("trecho_atual") or []
+    if not all(isinstance(x, str) and len(so_letras(x)) >= 15 for x in ([trechos] if isinstance(trechos, str) else trechos)):
+        erros.append("trecho_atual precisa ter pelo menos 15 letras do começo do texto do rascunho")
+    if not isinstance(ordem.get("dispensa_48h") or "", str):
+        erros.append("dispensa_48h precisa ser texto: quem autorizou e quando")
     for campo in ("correcoes", "dispensas"):
         if not isinstance(ordem.get(campo, []), list):
             erros.append(f"{campo} precisa ser uma lista")
@@ -282,7 +301,7 @@ def validar_ordem(ordem, contas):
         erros.append(f"conta desconhecida {ordem['conta']!r}")
     if ordem["modo"] not in ("PILOTO", "LOTE") or not isinstance(ordem.get("gravar"), bool):
         erros.append("modo precisa ser PILOTO ou LOTE, e gravar precisa ser true ou false")
-    if not sku_normal(ordem["sku"]):
+    if not sku_normal(ordem["sku"]) and ordem["sku"] != SEM_SKU:
         erros.append(f"SKU inválido {ordem['sku']!r}")
     for campo in ("slot", "horario_alternativo"):
         if ordem.get(campo):
@@ -399,7 +418,7 @@ def preparar(ordem, config, agora=None):
     na_pasta = re.search(r"SKU[_ -]*(\d{1,4})(?!\d)", pasta.name, re.I)
     fontes = {"ficha": ficha["sku"], "pasta": sku_normal(na_pasta.group(1)) if na_pasta else None,
               "auditoria": sku_normal(auditoria.get("sku"))}
-    if not any(fontes.values()):
+    if not any(fontes.values()) and ordem["sku"] != SEM_SKU:
         motivos.append("nem a ficha, nem a pasta, nem a auditoria informam o SKU")
     motivos += [f"{onde} indica o SKU {valor}" for onde, valor in fontes.items() if valor and valor != sku]
     if simples(ficha["produto"]) != simples(ordem["produto"]):
@@ -413,13 +432,20 @@ def preparar(ordem, config, agora=None):
     if re.search(r"FAIL|HOLD|REPROV|BLOCK|BLOQ", str(auditoria.get("status_final")), re.I):
         motivos.append(f"auditoria da pasta: {auditoria['status_final']}")
     if ficha["modo"] not in (None, "CALENDARIO_RASCUNHO_OK") or ficha["app"]:
-        motivos.append(f"modo de entrega não é rascunho Web: {ficha['modo'] or 'App Mobile'}")
+        # Na revisão o rascunho já existe no Studio Web: a ficha antiga não impede conferir.
+        (avisos if ordem["tipo"] == REVISAO else motivos).append(
+            f"modo de entrega não é rascunho Web: {ficha['modo'] or 'App Mobile'}")
     elif ficha["modo"] is None and not ficha["grade_web"]:
         motivos.append("a ficha não diz que o item é da Grade Regular do Studio Web")
+    gates = auditoria.get("gates") if isinstance(auditoria.get("gates"), dict) else {}
+    reprovados = [n for n, g in gates.items() if (g.get("status") if isinstance(g, dict) else g) == "FAIL"]
+    if reprovados:
+        avisos.append(f"a auditoria da pasta tem reprovação em {', '.join(reprovados)}")
     motivos += conferir_bloqueios(sku, ficha["produto"], ordem, regras)
-    pausados = [p for p in config["contas"][ordem["conta"]].get("pausados", []) if so_letras(p) in so_letras(
-        montar_descricao((ordem.get("legenda_aprovada") or ficha)[
-            "texto" if ordem.get("legenda_aprovada") else "legenda"], ficha["hashtags"]))]
+    aprovada = ordem.get("legenda_aprovada")
+    escrito = so_letras(montar_descricao(aprovada["texto"], aprovada["hashtags"]) if aprovada
+                        else montar_descricao(ficha["legenda"], ficha["hashtags"]))
+    pausados = [p for p in config["contas"][ordem["conta"]].get("pausados", []) if so_letras(p) in escrito]
     if pausados and (ordem["tipo"] == INCLUSAO or "descricao" in ordem["correcoes"]):
         motivos.append(f"o texto contém o termo de um rascunho pausado {pausados}: o robô não poderia reabrir o próprio "
                        "rascunho. Deixe o termo mais específico em 'pausados', no config.json")
@@ -437,7 +463,9 @@ def preparar(ordem, config, agora=None):
             avisos.append("a legenda aprovada não cita o nome do produto")
     problemas = higiene(legenda, hashtags, ficha["produto"], regras, (momento or agora).date(),
                         exigir_produto=not ordem.get("legenda_aprovada"))
-    if problemas:
+    if problemas and ordem["tipo"] == REVISAO and "descricao" not in ordem["correcoes"]:
+        avisos += [f"texto de referência: {p}" for p in problemas]  # nada será escrito: só avisa
+    elif problemas:
         raise Recusa("ERRO", [f"texto: {p}" for p in problemas])
 
     # Arquivos: lidos, nunca alterados.
@@ -458,12 +486,15 @@ def preparar(ordem, config, agora=None):
     if auditoria.get("status_final"):
         avisos.append(f"auditoria da pasta: {auditoria['status_final']}")
     return {
-        "ordem_id": ordem["ordem_id"], "tipo": ordem["tipo"], "conta": ordem["conta"], "sku": sku,
+        "ordem_id": ordem["ordem_id"], "tipo": ordem["tipo"], "conta": ordem["conta"],
+        "sku": sku_do_item(sku, ficha["produto"]), "dispensa_48h": ordem.get("dispensa_48h") or None,
+        "dispensas": ordem.get("dispensas") or [],
         "versao": versao, "modo": ordem["modo"], "gravar": ordem["gravar"], "produto": ficha["produto"],
         "slot": hora_de_brasilia(ordem["slot"]).isoformat(), "draft_id": ordem.get("draft_id"),
         "trecho_atual": ordem.get("trecho_atual") or None, "correcoes": sorted(ordem.get("correcoes") or []), "pasta": str(pasta),
         "video": str(pasta / VIDEO), "capa": str(pasta / CAPA), "duracao_s": duracao, "capa_px": list(medidas),
         **hashes, "descricao": montar_descricao(legenda, hashtags),
+        "descricao_da_ficha": montar_descricao(ficha["legenda"], ficha["hashtags"]),
         "origem_legenda": "substituicao aprovada" if ordem.get("legenda_aprovada") else "ficha",
         "programar_para": momento.isoformat() if momento else None,
         "estados": [] if momento else ["HORARIO_VENCIDO"],
@@ -483,6 +514,10 @@ class Diario:
 
     def travar(self, conta, tipo, motivo):
         gravar_json(self._trava(conta, tipo), {"motivo": motivo, "em": datetime.now(BRASILIA).isoformat()})
+
+    def motivo_da_trava(self, conta, tipo):
+        caminho = self._trava(conta, tipo)
+        return self._ler(caminho)["motivo"] if caminho.exists() else None
 
     def liberar(self, conta, tipo, motivo):
         """Só por ação do titular. A trava não é apagada: vira histórico."""
@@ -540,7 +575,7 @@ class Diario:
                     plano["programar_para"] and r["programar_para"] == plano["programar_para"])):
                 raise Recusa("RECONCILIACAO_NECESSARIA",
                              f"a ordem {r['ordem_id']} já usa este slot ou horário nesta conta")
-            if (r["conta"], r["sku"]) == (plano["conta"], plano["sku"]) and abs(
+            if not plano["dispensa_48h"] and (r["conta"], r["sku"]) == (plano["conta"], plano["sku"]) and abs(
                     datetime.fromisoformat(r["programar_para"] or r["slot"])
                     - datetime.fromisoformat(plano["programar_para"] or plano["slot"])) < timedelta(hours=48):
                 raise Recusa("ELEGIBILIDADE_DIVERGENTE",

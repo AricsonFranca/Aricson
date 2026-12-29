@@ -1,6 +1,8 @@
 """Testes contra uma imitação local do TikTok Studio. Não acessam o TikTok."""
+import contextlib
 import functools
 import http.server
+import io
 import json
 import os
 import struct
@@ -17,6 +19,7 @@ from playwright.sync_api import sync_playwright
 AQUI = Path(__file__).resolve().parent
 sys.path[:0] = [str(AQUI.parent), str(AQUI)]
 import abu  # noqa: E402
+import assistente  # noqa: E402
 import preparo as p  # noqa: E402
 import tela as t  # noqa: E402
 from test_preparo import DESCRICAO, FICHA_NOVA, PNG_FIM, mp4  # noqa: E402
@@ -243,6 +246,204 @@ class Testes(unittest.TestCase):
     def test_verificacao_sem_fim(self):
         self.verificacao("sem_fim", "NAO_CONCLUIDA_NO_PRAZO")
 
+    def test_verificacao_sem_fim_perto_da_reserva_ainda_salva(self):
+        original = t.Estudio.verificar
+
+        def apertado(tela, prazo):  # sobram poucos segundos quando a verificação começa
+            execucao = self.execucao
+            execucao.limite -= execucao.sobra() - 22
+            return original(tela, max(1, execucao.sobra() - 20))
+        criar = abu.Execucao.__init__
+
+        def guardar(execucao, *dados, **nomes):
+            criar(execucao, *dados, **nomes)
+            self.execucao = execucao
+        with mock.patch.object(t.Estudio, "verificar", apertado), mock.patch.object(abu.Execucao, "__init__", guardar):
+            self.verificacao("sem_fim", "NAO_CONCLUIDA_NO_PRAZO")
+
+    def test_piloto_vale_so_para_o_que_fez(self):
+        self.revisao(["descricao"], texto="Cola velha que o titular mandou trocar",
+                     ordem={"trecho_atual": "Cola velha que o titular mandou trocar"})
+        self.assertEqual(self.rodar()[1], 0)
+        arquivo = self.raiz / "homologacao.json"
+        self.assertTrue(abu.provado(arquivo, "@teste", "REVISAO", ["descricao"], "pacote"))
+        self.assertFalse(abu.provado(arquivo, "@teste", "REVISAO", ["descricao", "musica"], "pacote"))
+        self.assertFalse(abu.provado(arquivo, "@teste", "INCLUSAO", [], "pacote"))
+
+    def test_acha_o_rascunho_por_qualquer_texto_conhecido(self):
+        atual = "Cola nova, com o texto que o titular aprovou depois da ficha"
+        self.revisao(["musica"], texto=atual, ordem={"trecho_atual": ["Outro texto que chegou a ser aprovado", atual]})
+        r, saida = self.rodar()
+        self.assertEqual(saida, 0, r.get("erro"))
+        self.assertNotIn("DESCRICAO_DIFERENTE", r["codigos"])
+        self.assertEqual(self.estado()["itens"][2]["descricao"], atual)
+
+    def test_48h_dispensado_pelo_titular(self):
+        meses = "jan fev mar abr mai jun jul ago set out nov dez".split()
+        perto = AMANHA + timedelta(hours=30)
+        self.montar(publicadas=[{"titulo": "Conheça a cola epóxi 20g", "data":
+                                 f"{perto.day} de {meses[perto.month - 1]}, {perto:%H:%M} (GMT-3) Sao Paulo"}])
+        r, saida = self.rodar(dispensa_48h="titular")
+        self.assertEqual(saida, 0, r.get("erro"))
+        self.assertTrue(any("dispensado" in a for a in r["avisos"]))
+
+    # --- assistente
+    def assistente(self, respostas, lista):
+        """Roda o assistente inteiro, com o teclado simulado e o navegador do teste."""
+        base = self.raiz / "programa"
+        base.mkdir(exist_ok=True)
+        cfg = {**self.cfg, "pasta_dados": str(self.raiz / "dados")}
+        (base / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        (base / "lista.json").write_text(json.dumps(lista), encoding="utf-8")
+        respostas, texto, tela = iter(respostas), [], io.StringIO()
+
+        def responder(pedido):
+            texto.append(pedido)
+            return next(respostas)
+        contexto = mock.Mock(pages=[self.pagina])
+        original = abu.main
+        with mock.patch.object(abu, "PASTA", base), mock.patch("builtins.input", responder), \
+                mock.patch.object(abu, "abrir_navegador", lambda *_: contexto), \
+                mock.patch("playwright.sync_api.sync_playwright", mock.MagicMock()), \
+                mock.patch.object(abu, "main", lambda a: original([*a, "--config", str(base / "config.json")])), \
+                mock.patch.object(abu, "pacote_sha256", lambda **_: "pacote"), \
+                mock.patch.object(assistente.time, "sleep"), \
+                contextlib.redirect_stdout(tela), \
+                mock.patch.object(assistente, "mostrar_na_tela", lambda: True):
+            saida = assistente.main()
+        self.assertIsNone(next(respostas, None), "sobrou resposta")
+        return saida, tela.getvalue() + "\n".join(texto)
+
+    def item(self, ident, **mudancas):
+        ordem = {**self.ordem, "ordem_id": ident}
+        del ordem["elegibilidade"]
+        return {"nome": "Cola", "ordem": ordem, **mudancas}
+
+    def test_assistente_inclui_todos(self):
+        outra = self.raiz / "SLOT_07_20h30_SKU_062_FITA"
+        outra.mkdir()
+        for nome in (p.VIDEO, p.CAPA):
+            (outra / nome).write_bytes((Path(self.ordem["pasta"]) / nome).read_bytes())
+        (outra / p.VIDEO).write_bytes(mp4() + b"\0\0\0\x08free")
+        (outra / p.FICHA).write_bytes(
+            FICHA_NOVA.replace("061", "062").replace("Cola Epóxi 20g", "Fita Forte").replace("Cola que", "Fita que").encode())
+        aprovado = {"texto": "Fita Forte para pequenos reparos", "hashtags": "#a1 #b2 #c3 #d4 #e5".split()}
+        segundo = self.item("L-2", texto_proposto=aprovado, motivo_do_texto="motivo",
+                            perguntas=[{"texto": "Mantém?", "campo": "dispensa_48h"}])
+        segundo["ordem"].update(sku="062", produto="Fita Forte", pasta=str(outra), slot=(AMANHA + timedelta(hours=1)).isoformat())
+        recusado = self.item("L-3", perguntas=[{"texto": "Liberado?"}])
+        lista = [segundo, self.item("L-1"), recusado, self.item("L-4", parado="falta decidir")]
+        saida, texto = self.assistente(["1", "3", "N", "S", "S", "S", "S"], lista)
+        self.assertEqual(saida, 0, texto)
+        self.assertEqual([i["descricao"].split("\n")[0].split(" #")[0] for i in self.estado()["itens"][:2]],
+                         [aprovado["texto"], DESCRICAO.split("\n")[0].split(" #")[0]])
+        self.assertIn("Falta você conferir", texto)
+        tabela = next((self.raiz / "dados" / "relatorios").glob("TABELA_*.csv")).read_text(encoding="utf-8-sig").splitlines()
+        self.assertEqual(len(tabela), 3)
+        self.assertIn("RASCUNHO_SALVO + MUSICA_VALIDADA", tabela[1])
+        self.assertIn("4/50", tabela[2])
+        modos = {r["ordem_id"][:3]: json.loads((self.raiz / "dados" / "ordens" / f"{r['ordem_id']}.json").read_text(
+            encoding="utf-8"))["modo"] for r in p.Diario(self.raiz / "dados").registros()}
+        self.assertEqual(modos, {"L-1": "PILOTO", "L-2": "LOTE"})
+        saida, texto = self.assistente(["1"], [segundo, self.item("L-1")])  # o que já foi feito não volta
+        self.assertIn("Não há itens para o robô", texto)
+
+    def test_assistente_ensaio_e_trava(self):
+        self.revisao(["musica"])
+        item = self.item("R-1")
+        saida, texto = self.assistente(["1", "1", "1", "S", "S"], [item])
+        self.assertEqual(saida, 0, texto)
+        self.assertNotIn("salvamentos", self.estado())
+        self.assertIn("Ensaio terminado, nada foi salvo", texto)
+        self.revisao(["musica"], falha="capa")
+        saida, texto = self.assistente(["1", "1", "1", "S", "S"], [item])
+        self.assertEqual(saida, 2, texto)
+        self.assertIn("Nenhum outro item será feito", texto)
+        self.assertEqual(self.assistente(["1", "N"], [item])[0], 1)
+        self.revisao(["musica"])
+        saida, texto = self.assistente(["1", "S", "2", "1", "S", "S"], [item])
+        self.assertEqual(saida, 0, texto)
+        self.assertEqual(self.estado()["itens"][2]["musica"]["db"], -40)
+
+    def test_assistente_repete_a_verificacao_que_faltou(self):
+        self.montar(falha="sem_cota")
+        self.assertEqual(self.assistente(["1", "2", "1", "S", "S"], [self.item("L-1")])[0], 0)
+        self.pagina.evaluate("""() => { const e = JSON.parse(localStorage.estado); e.falha = '';
+            localStorage.estado = JSON.stringify(e); }""")
+        saida, texto = self.assistente(["1", "3", "S", "S"], [self.item("L-1")])
+        self.assertEqual(saida, 0, texto)
+        self.assertIn("completar: verificacoes", texto)
+        self.assertEqual(len(self.estado()["itens"]), 3)
+        self.assertIn("Não há itens para o robô", self.assistente(["1"], [self.item("L-1")])[1])
+
+    def mudar(self, **campos):
+        self.pagina.evaluate("""c => { const e = JSON.parse(localStorage.estado);
+            localStorage.estado = JSON.stringify({...e, ...c}); }""", campos)
+
+    def test_assistente_completa_a_musica_que_faltou(self):
+        self.montar(favoritas=[])
+        saida, texto = self.assistente(["1", "2", "1", "S", "S"], [self.item("L-1")])
+        self.assertEqual(saida, 0, texto)
+        self.mudar(favoritas=[LONGA])
+        saida, texto = self.assistente(["1", "3", "S", "S"], [self.item("L-1")])
+        self.assertEqual(saida, 0, texto)
+        itens = self.estado()["itens"]
+        self.assertEqual((len(itens), itens[0]["musica"]["db"]), (3, -40))
+        self.assertIn("Não há itens para o robô", self.assistente(["1"], [self.item("L-1")])[1])
+
+    def test_assistente_revisao_volta_se_faltou_musica(self):
+        self.revisao(["musica", "volume"], favoritas=[])
+        item = self.item("R-1")
+        self.assertEqual(self.assistente(["1", "2", "1", "S", "S"], [item])[0], 0)
+        self.mudar(favoritas=[LONGA])
+        saida, texto = self.assistente(["1", "3", "S", "S"], [item])
+        self.assertEqual(saida, 0, texto)
+        self.assertEqual(self.estado()["itens"][2]["musica"]["db"], -40)
+        self.assertIn("Não há itens para o robô", self.assistente(["1"], [item])[1])
+
+    def test_assistente_interrompido(self):
+        """A revisão interrompida volta; a inclusão que o titular viu no TikTok não é enviada de novo."""
+        def parar(*_):
+            raise KeyboardInterrupt
+        self.revisao(["musica"])
+        item = self.item("R-1")
+        with mock.patch.object(t.Estudio, "abrir_sons", parar), self.assertRaises(KeyboardInterrupt):
+            self.assistente(["1", "2", "1", "S", "S"], [item])
+        saida, texto = self.assistente(["1", "S", "2", "1", "S", "S"], [item])
+        self.assertEqual(saida, 0, texto)
+        self.assertEqual(self.estado()["itens"][2]["musica"]["db"], -40)
+        self.ordem.update(tipo="INCLUSAO")
+        for campo in ("draft_id", "correcoes"):
+            del self.ordem[campo]
+        self.montar()
+        with mock.patch.object(t.Estudio, "abrir_sons", parar), self.assertRaises(KeyboardInterrupt):
+            self.assistente(["1", "2", "1", "S", "S"], [self.item("L-1")])
+        texto = self.assistente(["1", "S", "S"], [self.item("L-1")])[1]
+        self.assertIn("confira você no TikTok", texto)
+
+    def test_assistente_ensaio_sem_a_pasta(self):
+        self.revisao(["musica"])
+        item = self.item("R-1")
+        item["ordem"]["pasta"] = str(self.raiz / "sumiu")
+        saida, texto = self.assistente(["1", "1", "1", "S", "S"], [item])
+        self.assertEqual(saida, 1)
+        self.assertIn("Google Drive está aberto", texto)
+
+    def test_revisao_com_horario_vencido_nao_fala_da_data(self):
+        self.revisao(["musica"], data=None, hora=None)
+        r, saida = self.rodar(slot=(datetime.now(p.BRASILIA) + timedelta(minutes=5)).isoformat())
+        self.assertEqual(saida, 0, r.get("erro"))
+        self.assertNotIn("HORARIO_VENCIDO", r["codigos"])
+        self.assertFalse(any("sem data programada" in x for x in r["pendencias"]))
+
+    def test_assistente_arquivo_trocado(self):
+        (Path(self.ordem["pasta"]) / p.AUDITORIA).write_text(json.dumps({"mp4_sha256": "0" * 64}), encoding="utf-8")
+        saida, texto = self.assistente(["1", "2", "1", "S", "S", "N"], [self.item("L-1")])
+        self.assertEqual(saida, 1, texto)
+        self.assertNotIn("envios", self.estado())
+        saida, texto = self.assistente(["1", "2", "1", "S", "S", "S"], [self.item("L-1")])
+        self.assertEqual(saida, 0, texto)
+
     def test_volume_aplicado_com_tab(self):
         self.montar(falha="so_tab")
         self.assertEqual(self.rodar()[1], 0)
@@ -419,7 +620,13 @@ class Testes(unittest.TestCase):
         for texto in ("Você pode fazer até 10 verificações por dia", "Verificaremos se há possíveis violações",
                       "Se houver problemas de direitos autorais encontrados, avisaremos"):
             self.assertIsNone(t.classificar(texto))
-        self.assertEqual(t.classificar("Detectamos problemas de direitos autorais"), t.PROBLEMA)
+        for texto, esperado in (
+                ("Detectamos problemas de direitos autorais", t.PROBLEMA),
+                ("Possível violação de direitos autorais detectada", t.PROBLEMA),
+                ("Problema de direitos autorais detectado. O som pode ser silenciado se for publicado.", t.PROBLEMA),
+                ("Não foi possível concluir a verificação. Tente novamente.", t.ERRO_VERIF),
+                ("Não é possível verificar: você atingiu o limite diário de verificações.", t.LIMITE)):
+            self.assertEqual(t.classificar(texto), esperado, texto)
         self.assertEqual(t.repetido_em_48h("Adesivo LED para colar na base de copos", agora, "Adesivo LED para Copo", agora), "parecido")
         self.assertIsNone(t.repetido_em_48h("Adesivo de parede", agora, "Adesivo LED para Copo", agora))
 

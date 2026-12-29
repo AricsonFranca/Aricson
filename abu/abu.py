@@ -97,6 +97,14 @@ def conferir(config, pasta_dados, arquivo, sha=None):
         return {"situacao": "ERRO", "motivos": [f"{type(erro).__name__}: {erro}"], "parada_geral": False}
 
 
+def provado(arquivo, conta, tipo, correcoes, pacote):
+    """O piloto vale no mesmo dia, para a mesma conta e fluxo, com este pacote e para o que ele chegou a fazer."""
+    import preparo
+    prova = (preparo.ler_json(arquivo) or {}).get(f"{conta} {tipo}", {})
+    return (prova.get("dia"), prova.get("pacote")) == (datetime.now(preparo.BRASILIA).date().isoformat(), pacote) \
+        and set(correcoes or []) <= set(prova.get("correcoes", []))
+
+
 # --- execução de um item ----------------------------------------------------
 class Execucao:
     """Um item, do começo ao fim. `etapa` diz onde parou; `codigos` e `pendencias` vão para o relatório."""
@@ -112,11 +120,17 @@ class Execucao:
         self.limite = self.comeco + config.get("tempo_maximo_s", 780)
         estudio.prazo = self.limite - self.RESERVA
         self.audio_antes = None
+        self.sem_teste = []  # no ensaio: o que não chegou a ser exercitado
         self.etapa, self.salvou, self.iniciou = "início", False, False
         self.codigos, self.pendencias, self.evidencias, self.tempos = list(plano["estados"]), [], [], {}
         self.r = {"ordem_id": plano["ordem_id"], "tipo": plano["tipo"], "conta": plano["conta"], "sku": plano["sku"],
                   "versao": plano["versao"], "produto": plano["produto"], "slot": plano["slot"], "modo": plano["modo"],
                   "gravar": plano["gravar"], "avisos": plano["avisos"]}
+        if "HORARIO_VENCIDO" in self.codigos and self.pode("horario"):
+            self.pendencias.append(f"sem data programada: {plano['motivo_horario']}")
+        elif "HORARIO_VENCIDO" in self.codigos:  # a revisão não mexe na data que já está no rascunho
+            self.codigos.remove("HORARIO_VENCIDO")
+            self.r["avisos"].append(f"{plano['motivo_horario']}; a data do rascunho não foi alterada")
 
     def em(self, etapa):
         self.tempos[self.etapa] = round(time.monotonic() - self.comeco - sum(self.tempos.values()), 1)
@@ -147,16 +161,15 @@ class Execucao:
 
     # Piloto: o primeiro item do dia, por conta e fluxo, com este mesmo pacote.
     def homologado(self):
-        import preparo
-        prova = (preparo.ler_json(self.arquivo_prova) or {}).get(f"{self.plano['conta']} {self.plano['tipo']}", {})
-        hoje = datetime.now(preparo.BRASILIA).date().isoformat()
-        return prova.get("dia") == hoje and prova.get("pacote") == self.pacote
+        return provado(self.arquivo_prova, self.plano["conta"], self.plano["tipo"], self.plano["correcoes"], self.pacote)
 
     def homologar(self):
         import preparo
         provas = preparo.ler_json(self.arquivo_prova) or {}
-        provas[f"{self.plano['conta']} {self.plano['tipo']}"] = {
-            "dia": datetime.now(preparo.BRASILIA).date().isoformat(), "pacote": self.pacote, "ordem": self.plano["ordem_id"]}
+        chave, conta, tipo = f"{self.plano['conta']} {self.plano['tipo']}", self.plano["conta"], self.plano["tipo"]
+        antes = provas.get(chave, {}).get("correcoes", []) if provado(self.arquivo_prova, conta, tipo, [], self.pacote) else []
+        provas[chave] = {"dia": datetime.now(preparo.BRASILIA).date().isoformat(), "pacote": self.pacote,
+                         "ordem": self.plano["ordem_id"], "correcoes": sorted({*antes, *self.plano["correcoes"]})}
         preparo.gravar_json(self.arquivo_prova, provas)
 
     # --- antes de escrever
@@ -170,8 +183,13 @@ class Execucao:
         if sumidos:  # sem reconhecer o pausado, ele poderia ser aberto por engano
             raise t.Parar(f"Não reconheci na lista os rascunhos pausados {sumidos}. Ajuste 'pausados' no config.json")
         self.antes = self.r["contagem_antes"] = len(titulos)
-        texto = self.plano["trecho_atual"] or self.plano["descricao"]
-        iguais = [i for i, x in enumerate(titulos) if t.mesmo_texto(x, texto, exato=not self.inclusao)]
+        # O texto pode ter sido trocado depois da ficha: procura por todos os que o item já teve.
+        atuais = self.plano["trecho_atual"] or []
+        textos = [*([atuais] if isinstance(atuais, str) else atuais), self.plano["descricao"], self.plano["descricao_da_ficha"]]
+
+        def conhecido(titulo, exato=False):
+            return any(t.mesmo_texto(titulo, x, exato) for x in textos)
+        iguais = [i for i, x in enumerate(titulos) if conhecido(x, exato=not self.inclusao)]
         if not self.inclusao:
             if not iguais:
                 raise Recusa("PULADO_NAO_ESTA_EM_RASCUNHOS", "nenhum rascunho da lista tem o texto deste item")
@@ -187,14 +205,16 @@ class Execucao:
         publicadas, completa = self.tela.publicacoes(datetime.now(BRASILIA))
         self.r["publicacoes_lidas"] = len(publicadas)
         if not completa:
-            self.r["avisos"].append(f"a busca de duplicidade leu só {len(publicadas)} publicações, menos de 14 dias")
+            self.r["avisos"].append(f"a busca de duplicidade leu só {len(publicadas)} publicações, menos de 21 dias")
         for titulo, quando in publicadas:
-            if t.mesmo_texto(titulo, texto):
+            if conhecido(titulo):
                 raise Recusa("RECONCILIACAO_NECESSARIA", f"já existe publicação ou agendamento com este texto ({quando})")
             repetido = t.repetido_em_48h(titulo, quando, self.plano["produto"], slot)
             if repetido == "parecido":
                 self.pendencia("CONFERIR_48H", f"produto parecido a menos de 48 h: {titulo[:80]!r} ({quando:%d/%m %Hh%M})")
-            if repetido == "igual":
+            if repetido == "igual" and self.plano["dispensa_48h"]:
+                self.r["avisos"].append(f"mesmo produto a menos de 48 h ({quando:%d/%m %Hh%M}), dispensado pelo titular")
+            elif repetido == "igual":
                 raise Recusa("ELEGIBILIDADE_DIVERGENTE", f"mesmo produto a menos de 48 h nesta conta ({quando:%d/%m %Hh%M})")
 
     # --- escrita na tela
@@ -221,6 +241,8 @@ class Execucao:
             if antes["original_db"] != alvo[1]:
                 tela.ajustar_volume("clipe_video", alvo[1])
                 mudou = True
+        if not mudou:
+            self.sem_teste.append("inclusão da música e tecla do volume" + (f" ({musica['motivo']})" if musica.get("motivo") else ""))
         musica.update(tela.ler_audio() if existe else {"original_db": tela.volume("clipe_video")})
         self.foto("sons")
         tela.fechar_sons(salvar=mudou)
@@ -265,6 +287,9 @@ class Execucao:
         if self.pode("horario"):
             self.em("horário")
             self.reconferir_janela(folga=5)  # para não vencer entre este ponto e a gravação
+            if not self.momento or antes and (antes["data"], antes["hora"]) == (
+                    [self.momento.year, self.momento.month, self.momento.day], f"{self.momento:%H:%M}"):
+                self.sem_teste.append("calendário e lista de horas")
             if self.momento:
                 quero = ((self.momento.year, self.momento.month, self.momento.day), f"{self.momento:%H:%M}")
                 mudou |= tela.horario() != quero
@@ -273,11 +298,11 @@ class Execucao:
             self.r["avisos"].append("verificações não simuladas, para não gastar o limite diário")
         elif self.inclusao or audio or self.pode("verificacoes"):
             self.em("verificações")
-            if audio and not self.inclusao:
+            if not self.inclusao:
                 for nome in ("verificar_musica", "verificar_conteudo"):
-                    tela.ligar(nome, False)  # áudio novo: o resultado antigo não vale mais
+                    tela.ligar(nome, False)  # o resultado antigo não vale: verifica de novo
             mudou |= not all(tela.ligado(n) for n in ("verificar_musica", "verificar_conteudo"))
-            self.resultado_das_verificacoes(tela.verificar(max(1, self.sobra())))
+            self.resultado_das_verificacoes(tela.verificar(max(1, self.sobra() - 20)))
         self.foto("formulario")
         return mudou
 
@@ -313,7 +338,9 @@ class Execucao:
     def divergencias(self, estado, audio):
         """O que está diferente do padrão e a ordem não mandou corrigir (ou não deu para corrigir)."""
         plano = self.plano
-        if self.linhas(estado["descricao"]) != self.linhas(plano["descricao"]):
+        trocados = plano["trecho_atual"] if not self.pode("descricao") else None
+        aceitos = ([trocados] if isinstance(trocados, str) else trocados) or [plano["descricao"]]
+        if self.linhas(estado["descricao"]) not in map(self.linhas, aceitos):
             self.pendencia("DESCRICAO_DIFERENTE", "a Descrição não é a da ficha ou da substituição aprovada")
         if self.momento and (estado["data"], estado["hora"]) != (
                 [self.momento.year, self.momento.month, self.momento.day], f"{self.momento:%H:%M}"):
@@ -442,9 +469,14 @@ class Execucao:
         self.tela.salvar_rascunho()
         self.comprovar(esperado["descricao"], esperado)
         # O piloto só libera o lote se provou tudo o que o lote vai fazer.
-        if plano["modo"] == "PILOTO" and not {"UI_NAO_PERSISTE_AGENDAMENTO", "HORARIO_VENCIDO", "PENDENTE_MUSICA_HUMANA",
-                                              "MUSICA_A_CONFERIR"} & set(self.codigos):
-            self.homologar()
+        if plano["modo"] == "PILOTO":
+            impedem = {"UI_NAO_PERSISTE_AGENDAMENTO"} | ({"HORARIO_VENCIDO"} if self.pode("horario") else set()) | (
+                {"PENDENTE_MUSICA_HUMANA", "MUSICA_A_CONFERIR"} if self.pode("musica") or self.pode("volume") else set())
+            impedem &= set(self.codigos)
+            if impedem:
+                self.r["avisos"].append(f"este piloto não libera o lote: {', '.join(sorted(impedem))}")
+            else:
+                self.homologar()
 
     def provar_que_nada_mudou(self, titulo):
         """Simulação de revisão: sai sem salvar, reabre e compara com o estado inicial."""
@@ -457,6 +489,7 @@ class Execucao:
             raise self.falha(f"A simulação alterou o rascunho: o áudio era {self.audio_antes} e ficou {audio}")
         self.pendencias.append(f"capa: conferir se a foto {self.foto_capa('capa_depois')} é a mesma de antes do ensaio "
                                f"({self.capa_antes})")
+        self.pendencias += [f"não foi testado neste ensaio: {x}" for x in self.sem_teste]
         self.codigos.append("SIMULADO_OK")
 
     def executar(self):

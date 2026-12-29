@@ -86,8 +86,8 @@ def classificar(texto):
     t = simples(texto)
     if "nenhum problema encontrado" in t:
         return PASS
-    if re.search(r"em andamento|verificando|aguarde|levara? (cerca|ate|alguns)|verificaremos|analisaremos|possive(l|is)"
-                 r"|se houver|se (for|forem) ", t):  # andamento ou texto explicativo, não um resultado
+    if re.search(r"em andamento|verificando|aguarde|levara? (cerca|ate|alguns)|verificaremos|analisaremos|ha possive(l|is)"
+                 r"|^se (houver|for|forem) ", t):  # andamento ou texto explicativo, não um resultado
         return None
     if "limite" in t and re.search(r"atingi|exced|esgot|alcanc", t):
         return LIMITE
@@ -233,7 +233,7 @@ class Estudio:
                 c = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
                 return c && !e.contains(c) ? (c.innerText || c.className || c.tagName) : ''; }""")
             raise FalhaNoItem(f"Não consegui clicar em {texto.strip()[:60]!r}" + (
-                f": está coberto por {str(por_cima)[:120]!r}. Se for um aviso, rode 'entrar' e feche-o" if por_cima else ""))
+                f": está coberto por {str(por_cima)[:120]!r}. Se for um aviso, abra o 1_INSTALAR_E_ENTRAR.bat e feche-o" if por_cima else ""))
 
     def todos(self, nome):
         return self.pagina.locator(self.sel[nome])
@@ -258,7 +258,7 @@ class Estudio:
     def conferir_tela(self):
         """Login, captcha ou uma janela que o robô não conhece."""
         if "/login" in self.pagina.url:
-            raise Parar("Sessão sem login. Rode o comando 'entrar'.")
+            raise Parar("Sessão sem login. Abra o 1_INSTALAR_E_ENTRAR.bat e entre de novo.")
         if SINAIS_DE_BLOQUEIO.search(self.pagina.locator("body").inner_text()):
             raise Parar("O TikTok pediu verificação. Resolva manualmente; o robô não tenta contornar.")
         janela = self.pagina.locator(f"{self.sel['janela']} >> visible=true")
@@ -365,7 +365,7 @@ class Estudio:
         raise Parar(f"A tela anuncia {anunciado} rascunhos, mas só consegui ler {len(titulos)}")
 
     def publicacoes(self, agora):
-        """Títulos e datas das publicações dos últimos 14 dias e agendadas; e se a leitura chegou até lá."""
+        """Títulos e datas das publicações dos últimos 21 dias e agendadas; e se a leitura chegou até lá."""
         self.pagina.goto(self.cfg["url_publicacoes"], wait_until="domcontentloaded")
         linhas = self.todos("linha_publicacao")
         try:
@@ -376,7 +376,7 @@ class Estudio:
 
         def alcancou():
             data = data_da_publicacao(linhas.last.inner_text(), agora)
-            return data and data < agora - timedelta(days=14)
+            return data and data < agora - timedelta(days=21)
         self.rolar(linhas, "Publicações", self.cfg.get("paginas_de_publicacoes", 20), alcancou)
         completa = alcancou() or self.anunciado("Publicações") == linhas.count()
         return [(linhas.nth(i).locator(self.sel["titulo_publicacao"]).first.inner_text(),
@@ -594,7 +594,8 @@ class Estudio:
         """Liga as duas verificações e devolve {nome: (resultado, texto da tela)}."""
         fim = time.monotonic() + min(prazo or 1e9, self.tempos["verificar"])
         repetida, recusadas, suspeita = set(), {}, {}
-        for nome in ("verificar_musica", "verificar_conteudo"):
+
+        def acionar(nome):
             try:
                 self.ligar(nome, True)
             except FalhaNoItem:  # com a cota do dia esgotada, o botão pode se recusar a ligar
@@ -602,6 +603,8 @@ class Estudio:
                 if classificar(texto) != LIMITE:
                     raise
                 recusadas[nome] = (LIMITE, texto)
+        acionar("verificar_musica")
+        acionar("verificar_conteudo")
         while True:
             lidos = {n: (classificar(t), t) for n, t in self.textos_das_verificacoes().items()} | recusadas
             for n, (resultado, texto) in lidos.items():
@@ -617,7 +620,7 @@ class Estudio:
                     self.clicar(botoes.first if n == "verificar_musica" else botoes.last)
                 else:
                     self.ligar(n, False)
-                    self.ligar(n, True)
+                    acionar(n)
                 self.pausa(2)
                 lidos[n] = (None, "")
             if all(resultado for resultado, _ in lidos.values()):

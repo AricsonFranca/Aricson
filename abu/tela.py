@@ -20,6 +20,10 @@ ROTULO_PROIBIDO = re.compile(r"\W*(continuar|sair|adicionar|duplicar|remover)\W*
 BOTAO_FINAL = '[data-e2e="post_video_button"]'
 SINAIS_DE_BLOQUEIO = re.compile(r"captcha|verifique para continuar|verify to continue"
                                 r"|arraste o controle|drag the slider", re.I)
+# Avisos de novidade do Studio: só fecha quando o único botão com texto é um destes e nada no aviso pede uma decisão.
+FECHAR_AVISO = re.compile(r"\W*(entendi|entendido|ok|ok,? entendi|certo|fechar|got it|close)\W*", re.I)
+AVISO_SERIO = re.compile(r"termos|pol[ií]tica|concord|aceit|consent|permiss|autoriz|pagamento|taxa|viola|suspen|restri|exclu"
+                         r"|descart|apag|erro|falh|n[ãa]o (foi|é) poss", re.I)
 MESES = ("janeiro", "fevereiro", "marco", "abril", "maio", "junho", "julho", "agosto", "setembro",
          "outubro", "novembro", "dezembro")
 MARCACOES = {"divulgacao": True, "sua_marca": False, "conteudo_marca": True, "ia": True, "publico_18": False}
@@ -154,6 +158,21 @@ HORA = """([campo, hora, minuto, parte]) => {
   if (grandes.length !== 2) return null;
   return grandes[parte === 'hora' ? 0 : 1].find(e => e.textContent.trim() === (parte === 'hora' ? hora : minuto)) || null;
 }"""
+# O aviso que está por cima da tela: seus botões com texto, o texto todo e se há campos para preencher.
+AVISO = """() => {
+  const visivel = e => e.getClientRects().length > 0;
+  for (const b of [...document.querySelectorAll('button,[role=button]')].filter(visivel)) {
+    const r = b.getBoundingClientRect(), topo = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+    if (!topo || !b.contains(topo) || !(b.innerText || '').trim()) continue;
+    let caixa = b.closest('[role=dialog],[role=alertdialog],[aria-modal=true]');
+    for (let p = b.parentElement; !caixa && p && p !== document.body; p = p.parentElement)
+      if (getComputedStyle(p).position === 'fixed') caixa = p;
+    if (!caixa || caixa.querySelector('[data-e2e],input,textarea,select,[contenteditable=true]')) continue;
+    const botoes = [...caixa.querySelectorAll('button,[role=button],a')].filter(e => visivel(e) && (e.innerText || '').trim());
+    if (botoes.length === 1) return {botao: b, texto: caixa.innerText.trim()};
+  }
+  return null;
+}"""
 IMAGEM = """e => [...e.querySelectorAll('img'), ...e.querySelectorAll('*'), e].map(x => x.currentSrc || x.src
   || (getComputedStyle(x).backgroundImage.match(/url\\((.+)\\)/) || [])[1]).filter(Boolean)[0] || ''"""
 # Só a estrutura dos elementos visíveis: sem cookies, senhas ou parâmetros de endereço.
@@ -190,6 +209,7 @@ class Estudio:
                        "favoritos": 12, "rolar": 8, "reler": 10, **config.get("tempos_s", {})}
         self.prazo = float("inf")  # Execucao define: nenhuma espera passa do tempo total da execução
         self.conta_conferida = False
+        self.avisos_fechados = []
         pagina.set_default_timeout(self.tempos["tela"] * 1000)
 
     # --- utilidades -------------------------------------------------------
@@ -225,10 +245,13 @@ class Estudio:
             raise Parar(f"Clique proibido bloqueado: {texto.strip()[:80]!r}")
         if elemento.evaluate("(e, s) => !!e.closest(s) || !!e.querySelector(s)", BOTAO_FINAL):
             raise Parar("Clique proibido bloqueado: botão final de publicação")
+        fechados = len(self.avisos_fechados)
         try:
             elemento.click()
         except Exception:
             self.conferir_tela()
+            if len(self.avisos_fechados) > fechados:  # era só um aviso do TikTok por cima
+                return self.clicar(elemento, conteudo)
             por_cima = elemento.evaluate("""e => { const r = e.getBoundingClientRect(),
                 c = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
                 return c && !e.contains(c) ? (c.innerText || c.className || c.tagName) : ''; }""")
@@ -240,10 +263,13 @@ class Estudio:
 
     def unico(self, nome, dentro=None, visivel=True):
         achados = (dentro or self.pagina).locator(self.sel[nome])
+        fechados = len(self.avisos_fechados)
         try:
             achados.first.wait_for(state="visible" if visivel else "attached")
         except Exception:
             self.conferir_tela()
+            if len(self.avisos_fechados) > fechados:
+                return self.unico(nome, dentro, visivel)
             raise FalhaNoItem(f"'{nome}' não apareceu na tela")
         if achados.count() != 1:
             raise FalhaNoItem(f"Esperava 1 elemento para '{nome}', encontrei {achados.count()}")
@@ -261,9 +287,28 @@ class Estudio:
             raise Parar("Sessão sem login. Abra o 1_INSTALAR_E_ENTRAR.bat e entre de novo.")
         if SINAIS_DE_BLOQUEIO.search(self.pagina.locator("body").inner_text()):
             raise Parar("O TikTok pediu verificação. Resolva manualmente; o robô não tenta contornar.")
+        self.fechar_avisos()
         janela = self.pagina.locator(f"{self.sel['janela']} >> visible=true")
         if janela.count():
             raise FalhaNoItem(f"Janela inesperada: {' '.join(janela.first.inner_text().split())[:200]!r}")
+
+    def fechar_avisos(self):
+        """Fecha avisos de novidade do TikTok. Qualquer janela que peça uma decisão fica para o titular."""
+        while len(self.avisos_fechados) < 5:
+            achado = self.pagina.evaluate_handle(AVISO)
+            botao = achado.get_property("botao").as_element() if achado.json_value() else None
+            if not botao:
+                return
+            texto = " ".join(achado.get_property("texto").json_value().split())
+            if not FECHAR_AVISO.fullmatch(botao.inner_text().strip()) or AVISO_SERIO.search(texto):
+                return
+            self.foto("aviso_do_tiktok")
+            self.avisos_fechados.append(texto[:200])
+            botao.click()
+            try:
+                self.esperar(lambda: not botao.is_visible(), self.tempos["curto"], "")
+            except FalhaNoItem:
+                raise FalhaNoItem(f"Um aviso do TikTok não fechou: {texto[:120]!r}")
 
     def foto(self, nome):
         limpo = re.sub(r"\W+", "_", nome)[:60]

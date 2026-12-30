@@ -56,7 +56,10 @@ function detalhes(processando){ const falta=processando||F('processando_sempre')
   <button data-e2e="save_draft_button" aria-disabled="${!!falta}" onclick="gravar()">Salvar rascunho</button>
   <button data-e2e="post_video_button" onclick="E.publicou=1;guardar()">${d.data?'Agendar':'Publicar'}</button>
   ${F('coberta')?'<div style="position:fixed;inset:0;background:#0003">Conheça as novidades</div>':''}
-  ${F('janela')?'<div role="dialog" aria-modal="true">Novidade no Studio <button>Entendi</button></div>':''}`);
+  ${F('novidade')||F('novidade_tarde')||F('aviso_serio')?`<div id="aviso" style="position:fixed;inset:0;background:#0008;display:${F('novidade_tarde')?'none':'block'}"><div style="background:#fff;margin:40px">
+    ${F('aviso_serio')?'Ao continuar, você aceita os novos termos':'Novos recursos de edição adicionados'} <button><i></i></button><button onclick="document.getElementById('aviso').remove()">Entendi</button></div></div>`:''}
+  ${F('janela')?'<div role="dialog" aria-modal="true">Novidade no Studio <button>Testar</button><button>Entendi</button></div>':''}`);
+  if(F('novidade_tarde')) setTimeout(()=>{ const a=document.getElementById('aviso'); if(a) a.style.display='block'; },700);
   const c=app.querySelector('[contenteditable]'); escrever(c,d.descricao);
   c.addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); mudar(c,'\n'); }
     if(e.key==='Backspace'&&getSelection().toString()){ e.preventDefault(); escrever(c,d.descricao=''); } });

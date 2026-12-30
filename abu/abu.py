@@ -519,6 +519,7 @@ class Execucao:
                     self.registrar(self.diario.travar, self.plano["conta"], self.plano["tipo"],
                                    f"{self.plano['ordem_id']} parou em '{self.etapa}': {self.r['erro']['motivo'][:200]}")
         self.em("fim")
+        self.r["avisos"] = [*self.r["avisos"], *(f"fechei um aviso do TikTok: {x}" for x in self.tela.avisos_fechados)]
         self.r.update(codigos=self.codigos, pendencias=self.pendencias, evidencias=self.evidencias, tempos_s=self.tempos,
                       sucesso=not saida, so_do_titular=["vincular produto", "autorizar anúncio", "botão final Agendar/Publicar"],
                       fim=datetime.now(preparo.BRASILIA).isoformat(timespec="seconds"))

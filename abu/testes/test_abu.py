@@ -580,6 +580,20 @@ class Testes(unittest.TestCase):
         self.assertEqual(saida, 0, r.get("erro"))
         self.assertIn("LIMITE_10_DIA_ATINGIDO", r["codigos"])
 
+    def test_fecha_aviso_de_novidade(self):
+        for n, falha in enumerate(("novidade", "novidade_tarde")):
+            with self.subTest(falha):
+                self.revisao(["musica"], falha=falha)
+                r, saida = self.rodar(ordem_id=f"T-{n}")
+                self.assertEqual(saida, 0, r.get("erro"))
+                self.assertTrue(any("Novos recursos de edição" in a for a in r["avisos"]), r["avisos"])
+                self.assertEqual(self.estado()["itens"][2]["musica"]["db"], -40)
+
+    def test_aviso_que_pede_decisao_para(self):
+        self.revisao(["musica"], falha="aviso_serio")
+        r = self.falhou("ERRO", "aceita os novos termos")
+        self.assertFalse(any("fechei um aviso" in a for a in r["avisos"]))
+
     def test_tela_coberta(self):
         self.parada("coberta", "Conheça as novidades")
 

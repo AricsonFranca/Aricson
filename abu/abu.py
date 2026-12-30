@@ -18,6 +18,7 @@ import contextlib
 import hashlib
 import json
 import os
+import socket
 import sys
 import time
 from datetime import datetime
@@ -566,51 +567,74 @@ def abrir_navegador(pw, config, conta, pasta_dados):
 
 
 LIGADOS = {}  # navegador do titular: uma conexão só por execução, para o Chrome pedir a autorização uma vez
-COMO_LIBERAR = ("Não consegui usar o seu {0}. Nele, digite na barra de endereço {1}://inspect/#remote-debugging e marque "
-                "'Allow remote debugging for this browser instance' (Permitir depuração remota). Deixe o {0} aberto e, "
-                "quando ele perguntar, clique em Permitir")
+JANELA_DO_ABU = set()  # contas em que o titular preferiu, nesta execução, a janela própria do robô
 
 
 def nomes_do_navegador(dados):
     return ("Edge", "edge") if dados["navegador"] == "msedge" else ("Chrome", "chrome")
 
 
+def endereco_do_navegador(dados):
+    """Endereço que o navegador publica quando o titular marca a permissão. Explica o motivo quando não dá para usar."""
+    from tela import Parar
+    nome, inicio = nomes_do_navegador(dados)
+    pasta = Path(dados.get("pasta_do_navegador") or Path(os.environ.get("LOCALAPPDATA", ""),
+                 *(("Microsoft", "Edge") if nome == "Edge" else ("Google", "Chrome")), "User Data"))
+    marcar = (f"No seu {nome}, digite na barra de endereço {inicio}://inspect/#remote-debugging e marque "
+              "'Allow remote debugging for this browser instance' (Permitir depuração remota)")
+    try:
+        porta, caminho = (pasta / "DevToolsActivePort").read_text(encoding="utf-8").split()[:2]
+        porta = int(porta)
+    except (OSError, ValueError):
+        raise Parar(f"A permissão está desmarcada. {marcar}")
+    try:
+        socket.create_connection(("127.0.0.1", porta), 5).close()
+    except OSError:
+        raise Parar(f"A permissão está marcada, mas o {nome} não está atendendo na porta {porta}. {marcar.replace("e marque", "desmarque e marque de novo")}")
+    return f"ws://127.0.0.1:{porta}{caminho}"
+
+
 def conectar(dados):
     """Usa o navegador que o titular já deixou aberto e autorizou. O ABU só trabalha na aba que ele mesmo abre."""
-    from urllib.parse import quote
     from playwright.sync_api import sync_playwright
     from tela import Parar
-    canal = dados["navegador"]
+    canal, nome = dados["navegador"], nomes_do_navegador(dados)[0]
     if canal in LIGADOS and LIGADOS[canal][1].is_connected():
         return LIGADOS[canal][1].contexts[0]
     desconectar()
-    endereco = f"remote-debugging://{canal}" + (
-        f"?userDataDir={quote(dados['pasta_do_navegador'], safe='')}" if dados.get("pasta_do_navegador") else "")
+    endereco = endereco_do_navegador(dados)
     pw = sync_playwright().start()
     try:
         navegador = pw.chromium.connect_over_cdp(endereco, is_local=True, no_defaults=True, timeout=120_000)
     except Exception as erro:
         pw.stop()
-        raise Parar(f"{COMO_LIBERAR.format(*nomes_do_navegador(dados))}. Detalhe: {str(erro).split(chr(10))[0][:160]}")
+        recusou = "403" in str(erro)
+        raise Parar(f"O {nome} {'recusou a ligação' if recusou else 'não respondeu'}: a pergunta de permissão não foi aceita. Ela aparece "
+                    f"dentro do {nome} e pode estar atrás desta janela preta. Clique em Permitir (Allow). "
+                    f"Detalhe: {' '.join(str(erro).split())[:200]}")
     LIGADOS[canal] = pw, navegador
     return navegador.contexts[0]
 
 
-def pedir_navegador(dados, aguardar=input):
+def pedir_navegador(dados, conta, aguardar=input):
     """Com o titular presente: liga no navegador dele, explicando o que falta. Não faz nada no perfil próprio do robô."""
     from tela import Parar
-    if not dados.get("meu_navegador"):
+    if not dados.get("meu_navegador") or conta in JANELA_DO_ABU:
         return
     nome = nomes_do_navegador(dados)[0]
-    for falta in (2, 1, 0):
-        print(f"Vou usar o seu {nome}, que precisa estar aberto. Se ele perguntar, clique em Permitir (Allow).")
+    while True:
+        print(f"\nVou usar o seu {nome}. OLHE O {nome.upper()} AGORA: se ele perguntar, clique em Permitir (Allow).")
         try:
             conectar(dados)
             return
         except Parar as erro:
-            if not falta:
-                raise
-            aguardar(f"{erro}\nDepois aperte Enter aqui para tentar de novo: ")
+            print(f"\nNão consegui. {erro}")
+        resposta = aguardar("\nEnter = tentar de novo | J = usar a janela própria do ABU (exige login nela) | P = parar: ").strip().upper()
+        if resposta == "J":
+            JANELA_DO_ABU.add(conta)
+            return
+        if resposta == "P":
+            raise Parar(f"O {nome} não foi liberado. Nada foi feito")
 
 
 def desconectar():
@@ -625,7 +649,7 @@ def desconectar():
 @contextlib.contextmanager
 def aba_do_robo(config, conta, pasta_dados):
     dados = config["contas"][conta]
-    if dados.get("meu_navegador"):
+    if dados.get("meu_navegador") and conta not in JANELA_DO_ABU:
         from tela import Parar
         contexto = conectar(dados)
         pagina = contexto.new_page()
@@ -724,7 +748,7 @@ def main(argv=None):
             plano = planejar(config, pasta_dados, a.arquivo, a.arquivo_sha256) if a.comando == "executar" else None
             conta = plano["conta"] if plano else a.conta
             if not plano:
-                pedir_navegador(config["contas"][conta])
+                pedir_navegador(config["contas"][conta], conta)
             with aba_do_robo(config, conta, pasta_dados) as pagina:
                 if not plano:
                     entrar(pagina, config, conta, pasta_dados)

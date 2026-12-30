@@ -307,7 +307,7 @@ def main():
     destino = pasta_dados / "relatorios" / f"TABELA_{conta.lstrip('@')}_{agora:%Y%m%d_%H%M%S}.csv"
     if prontos:
         try:
-            abu.pedir_navegador(config["contas"][conta])
+            abu.pedir_navegador(config["contas"][conta], conta)
         except Parar as erro:
             print(f"PARADO: {erro}")
             return 2

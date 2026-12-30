@@ -313,9 +313,13 @@ class Testes(unittest.TestCase):
                                   input=entrada, capture_output=True, text=True, timeout=60)
         self.cfg["contas"]["@teste"].update(navegador="chrome", meu_navegador=True, pasta_do_navegador=str(perfil))
         (self.raiz / "c.json").write_text(json.dumps({**self.cfg, "pasta_dados": str(self.raiz / "dados")}), encoding="utf-8")
-        r = programa_abu("entrar", "--conta", "@teste", entrada="\n\n\n")  # navegador fechado: explica o que fazer
+        r = programa_abu("entrar", "--conta", "@teste", entrada="\np\n")  # navegador fechado: explica o que fazer
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("est\\xe1 desmarcada", r.stdout)
         self.assertIn("chrome://inspect/#remote-debugging", r.stdout)
+
+        (perfil / "DevToolsActivePort").write_text("1\n/devtools/browser/velho")  # sobrou de uma sessão anterior
+        self.assertIn("est\\xe1 atendendo", programa_abu("entrar", "--conta", "@teste", entrada="p\n").stdout)
 
         processo = abrir()
         porta = (perfil / "DevToolsActivePort").read_text().split()[0]
@@ -339,6 +343,35 @@ class Testes(unittest.TestCase):
         (perfil / "Default" / "Preferences").write_text(json.dumps(preferencias), encoding="utf-8")
         abrir()
         self.assertIn("com zoom", programa_abu("entrar", "--conta", "@teste", entrada="\n").stderr)
+
+    def test_escolhe_a_janela_do_abu(self):
+        dados = {"navegador": "msedge", "meu_navegador": True, "pasta_do_navegador": str(self.raiz)}
+        with contextlib.redirect_stdout(io.StringIO()):
+            abu.pedir_navegador(dados, "@teste", lambda _: "j")
+        self.addCleanup(abu.JANELA_DO_ABU.clear)
+        contexto = mock.Mock(pages=[self.pagina])
+        with mock.patch.object(abu, "abrir_navegador", lambda *_: contexto), \
+                mock.patch("playwright.sync_api.sync_playwright", mock.MagicMock()), \
+                abu.aba_do_robo({"contas": {"@teste": dados}}, "@teste", self.raiz) as pagina:
+            self.assertIs(pagina, self.pagina)
+
+    def test_permissao_nao_aceita(self):
+        """O navegador atende, mas recusa a ligação (ninguém clicou em Permitir)."""
+        class Recusa(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_error(403)
+
+            def log_message(self, *_):
+                pass
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Recusa) as srv:
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            (self.raiz / "DevToolsActivePort").write_text(f"{srv.server_port}\n/devtools/browser/x")
+            self.cfg["contas"]["@teste"].update(navegador="msedge", meu_navegador=True, pasta_do_navegador=str(self.raiz))
+            (self.raiz / "c.json").write_text(json.dumps({**self.cfg, "pasta_dados": str(self.raiz / "dados")}), encoding="utf-8")
+            r = subprocess.run([sys.executable, str(AQUI.parent / "abu.py"), "entrar", "--conta", "@teste", "--config",
+                                str(self.raiz / "c.json")], input="p\n", capture_output=True, text=True, timeout=60)
+            srv.shutdown()
+        self.assertIn("Edge recusou a liga", r.stdout, r.stderr)
 
     # --- assistente
     def assistente(self, respostas, lista):

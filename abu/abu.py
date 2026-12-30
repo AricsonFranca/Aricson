@@ -18,6 +18,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import socket
 import sys
 import time
@@ -77,10 +78,10 @@ def limpar_antigos(pasta, dias=7):
 # --- conferência sem tela ---------------------------------------------------
 def planejar(config, pasta_dados, arquivo, sha=None):
     import preparo
+    livre = preparo.conferir_disco(Path(pasta_dados).anchor or "/", config["regras"].get("disco_minimo_gib", 10))
     plano = preparo.preparar(preparo.ler_ordem(arquivo, sha), config)
     preparo.Diario(pasta_dados).conferir(plano)
-    plano["disco_livre_gib"] = preparo.conferir_disco(
-        Path(pasta_dados).anchor or "/", config["regras"].get("disco_minimo_gib", 10))
+    plano["disco_livre_gib"] = livre
     return plano
 
 
@@ -119,7 +120,7 @@ class Execucao:
         self.inclusao = plano["tipo"] == "INCLUSAO"
         self.momento = datetime.fromisoformat(plano["programar_para"]) if plano["programar_para"] else None
         self.comeco = comeco or time.monotonic()
-        self.limite = self.comeco + config.get("tempo_maximo_s", 780)
+        self.fim_previsto = self.comeco + config.get("tempo_maximo_s", 780)
         estudio.prazo = self.limite - self.RESERVA
         self.audio_antes = None
         self.sem_teste = []  # no ensaio: o que não chegou a ser exercitado
@@ -149,6 +150,10 @@ class Execucao:
     def foto_capa(self, nome):
         self.evidencias.append(self.tela.foto_capa(f"{self.plano['ordem_id']}_{nome}"))
         return Path(self.evidencias[-1]).name
+
+    @property
+    def limite(self):
+        return self.fim_previsto + self.tela.pausado
 
     def sobra(self):
         """Segundos até a hora de salvar, já descontada a reserva."""
@@ -254,7 +259,7 @@ class Execucao:
         """Capa, texto, música, marcações, horário e verificações, na ordem da tela. True se algo mudou."""
         import preparo
         tela, plano, mudou = self.tela, self.plano, False
-        antes = self.r["estado_antes"] = None if self.inclusao else tela.estado()
+        antes = self.r["estado_antes"] = None if self.inclusao else tela.estavel(tela.estado, tela.tempos["reler"])
         if self.pode("capa"):
             self.em("capa")
             tela.trocar_capa(plano["capa"])
@@ -483,8 +488,15 @@ class Execucao:
     def provar_que_nada_mudou(self, titulo):
         """Simulação de revisão: sai sem salvar, reabre e compara com o estado inicial."""
         self.em("prova da simulação")
-        if self.reencontrar(titulo) != self.plano["draft_id"] or self.tela.estado() != self.r["estado_antes"]:
-            raise self.falha("A simulação alterou o rascunho")
+        if self.reencontrar(titulo) != self.plano["draft_id"]:
+            raise self.falha("Reabri outro rascunho depois da simulação")
+        antes = self.r["estado_antes"]
+        try:  # um campo pode aparecer com atraso: só é diferença se continuar diferente
+            self.tela.esperar(lambda: self.tela.estado() == antes, self.tela.tempos["reler"], "")
+        except self.erro_de_item():
+            agora = self.tela.estado()
+            raise self.falha("A simulação alterou o rascunho: " + "; ".join(
+                f"{n} era {antes[n]!r} e ficou {agora[n]!r}"[:150] for n in antes if antes[n] != agora[n]))
         audio = self.tela.ler_audio() if self.tela.abrir_sons() else {"original_db": self.tela.volume("clipe_video")}
         self.tela.fechar_sons(salvar=False)
         if audio != self.audio_antes:
@@ -561,9 +573,15 @@ class Execucao:
 def abrir_navegador(pw, config, conta, pasta_dados):
     perfil = Path(pasta_dados) / "perfis" / conta.lstrip("@")
     perfil.mkdir(parents=True, exist_ok=True)
-    return pw.chromium.launch_persistent_context(
-        str(perfil), channel=config["contas"][conta]["navegador"], headless=False, no_viewport=True,
-        locale="pt-BR", chromium_sandbox=True, args=["--start-maximized"])
+    try:
+        return pw.chromium.launch_persistent_context(
+            str(perfil), channel=config["contas"][conta]["navegador"], headless=False, no_viewport=True,
+            locale="pt-BR", chromium_sandbox=True, args=["--start-maximized"])
+    except Exception as erro:
+        from tela import Parar
+        nome = nomes_do_navegador(config["contas"][conta])[0]
+        raise Parar(f"Não consegui abrir a janela do ABU no {nome}. Se houver uma janela dele aberta de antes, feche-a e tente de novo. "
+                    f"Detalhe: {' '.join(str(erro).split())[:200]}")
 
 
 LIGADOS = {}  # navegador do titular: uma conexão só por execução, para o Chrome pedir a autorização uma vez
@@ -608,6 +626,8 @@ def conectar(dados):
         navegador = pw.chromium.connect_over_cdp(endereco, is_local=True, no_defaults=True, timeout=120_000)
     except Exception as erro:
         pw.stop()
+        if "<ws connected>" in str(erro):
+            raise Parar(f"O {nome} aceitou, mas uma aba travada impediu a ligação. Feche as outras abas do {nome} e tente de novo")
         recusou = "403" in str(erro)
         raise Parar(f"O {nome} {'recusou a ligação' if recusou else 'não respondeu'}: a pergunta de permissão não foi aceita. Ela aparece "
                     f"dentro do {nome} e pode estar atrás desta janela preta. Clique em Permitir (Allow). "
@@ -616,7 +636,34 @@ def conectar(dados):
     return navegador.contexts[0]
 
 
-def pedir_navegador(dados, conta, aguardar=input):
+TITULAR = None  # o assistente liga: chama a pessoa quando o robô encontra um aviso que só ela pode fechar
+
+
+def na_frente(sim):
+    """Windows: deixa a janela preta por cima do navegador enquanto espera a pessoa."""
+    with contextlib.suppress(Exception):
+        import ctypes
+        janela = ctypes.windll.kernel32.GetConsoleWindow
+        janela.restype = ctypes.c_void_p
+        ctypes.windll.user32.SetWindowPos(ctypes.c_void_p(janela()), ctypes.c_void_p(-1 if sim else -2), 0, 0, 0, 0, 0x13)
+
+
+def chamar_titular(texto):
+    """Fala na janela preta mesmo quando a saída do item está guardada para o relatório. None: a espera acabou."""
+    with contextlib.suppress(Exception):
+        print(f"\a\n>>> {texto}" if texto else "    Certo, continuando...", file=sys.__stdout__, flush=True)
+    na_frente(bool(texto))
+
+
+def perguntar(texto):
+    na_frente(True)
+    try:
+        return input("\a" + texto)
+    finally:
+        na_frente(False)
+
+
+def pedir_navegador(dados, conta, aguardar=perguntar):
     """Com o titular presente: liga no navegador dele, explicando o que falta. Não faz nada no perfil próprio do robô."""
     from tela import Parar
     if not dados.get("meu_navegador") or conta in JANELA_DO_ABU:
@@ -651,13 +698,14 @@ def aba_do_robo(config, conta, pasta_dados):
     dados = config["contas"][conta]
     if dados.get("meu_navegador") and conta not in JANELA_DO_ABU:
         from tela import Parar
-        contexto = conectar(dados)
-        pagina = contexto.new_page()
         try:
-            pagina.goto(config["url_rascunhos"], wait_until="domcontentloaded")
-            medidas = contexto.new_cdp_session(pagina).send("Page.getLayoutMetrics")
-            if abs(medidas["cssVisualViewport"].get("zoom", 1) - 1) > 0.01:  # com zoom, os cliques podem sair do lugar
-                raise Parar("O TikTok está com zoom no seu navegador. Abra o TikTok, aperte Ctrl e 0 (zero) e tente de novo")
+            pagina = conectar(dados).new_page()
+        except Parar:
+            raise
+        except Exception:  # o navegador foi fechado e aberto de novo desde a última ligação
+            desconectar()
+            pagina = conectar(dados).new_page()
+        try:
             yield pagina
         finally:
             with contextlib.suppress(Exception):
@@ -674,12 +722,34 @@ def aba_do_robo(config, conta, pasta_dados):
                 contexto.close()
 
 
-def entrar(pagina, config, conta, pasta_dados, aguardar=input):
-    """Login manual; ao final confirma a conta, para descobrir problemas com você presente."""
-    from tela import Estudio
-    pagina.goto(config["url_rascunhos"], wait_until="domcontentloaded")
-    aguardar(f"Entre na conta {conta} na janela aberta. Quando vir a lista de rascunhos, aperte Enter aqui: ")
-    print(f"Conta confirmada: {conta}. Rascunhos lidos: {len(Estudio(config, conta, pagina, pasta_dados).rascunhos())}")
+def entrar(pagina, config, conta, pasta_dados, aguardar=perguntar, chamar=chamar_titular):
+    """Confirma a conta sozinho. Só chama o titular se houver algo para ele resolver, com a janela ainda aberta."""
+    from tela import Estudio, Parar
+    estudio = Estudio(config, conta, pagina, pasta_dados)
+    while True:
+        try:
+            pagina.goto(config["url_rascunhos"], wait_until="domcontentloaded")
+            with contextlib.suppress(Exception):  # se nenhuma das duas telas aparecer, rascunhos() explica
+                estudio.esperar(lambda: "/login" in pagina.url or estudio.todos("linha_rascunho").count(), estudio.tempos["tela"], "")
+            if "/login" in pagina.url:
+                chamar(f"O TikTok pediu login. Entre na conta {conta} na janela do navegador. Depois do login eu continuo sozinho.")
+                try:
+                    estudio.esperar(lambda: "/login" not in pagina.url, 900, "O login não foi feito em 15 minutos")
+                finally:
+                    chamar(None)
+                estudio.pausa(2)
+                continue
+            print(f"Conta confirmada: {conta}. Rascunhos lidos: {len(estudio.rascunhos())}")
+            return
+        except Exception as erro:
+            if pagina.is_closed():
+                raise Parar("A janela do navegador foi fechada")
+            motivo = str(erro).split("\nCall log")[0][:400]
+            with contextlib.suppress(Exception):
+                estudio.retrato("entrar")
+            if aguardar(f"\nNão consegui confirmar a conta {conta}: {motivo}\n"
+                        "Resolva na janela do navegador, que continua aberta. Depois: Enter = tentar de novo | P = parar: ").strip().upper() == "P":
+                raise Parar(f"Conta {conta} não confirmada: {motivo}")
 
 
 def main(argv=None):
@@ -754,7 +824,9 @@ def main(argv=None):
                     entrar(pagina, config, conta, pasta_dados)
                     return 0
                 limpar_antigos(pasta_dados / "evidencias")
-                relatorio, saida = Execucao(config, plano, Estudio(config, conta, pagina, pasta_dados),
+                estudio = Estudio(config, conta, pagina, pasta_dados)
+                estudio.titular = TITULAR
+                relatorio, saida = Execucao(config, plano, estudio,
                                             preparo.Diario(pasta_dados), pacote, comeco).executar()
         mostrar(relatorio)
         return saida

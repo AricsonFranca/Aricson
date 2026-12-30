@@ -74,7 +74,7 @@ class Testes(unittest.TestCase):
                         url_upload=base + "?tela=upload", ritmo_digitacao_ms=0,
                         contas={"@teste": {"navegador": None, "pausados": ["Pausado"]}},
                         tempos_s={"tela": 1.5, "curto": 1, "pausa": 0.02, "upload": 1.5, "processar": 1.5,
-                                  "verificar": 3, "favoritos": 0.4, "rolar": 0.3, "reler": 0.5})
+                                  "verificar": 3, "favoritos": 0.4, "rolar": 0.3, "reler": 0.5, "titular": 0})
         self.cfg["regras"].update(hashtags_obrigatorias=[], hashtags_vedadas=[], disco_minimo_gib=0, bloqueios=[])
         self.ordem = {
             "ordem_id": "T-1", "tipo": "INCLUSAO", "conta": "@teste", "slot": AMANHA.isoformat(), "sku": "061",
@@ -342,7 +342,16 @@ class Testes(unittest.TestCase):
         preferencias.setdefault("partition", {})["default_zoom_level"] = {"x": 2.0}
         (perfil / "Default" / "Preferences").write_text(json.dumps(preferencias), encoding="utf-8")
         abrir()
-        self.assertIn("com zoom", programa_abu("entrar", "--conta", "@teste", entrada="\n").stderr)
+        porta = (perfil / "DevToolsActivePort").read_text().split()[0]
+        meu = self.pw.chromium.connect_over_cdp(f"http://127.0.0.1:{porta}")
+        self.addCleanup(meu.close)
+        self.pagina = meu.contexts[0].new_page()
+        self.revisao(["musica"], ordem={"ordem_id": "T-ZOOM"})  # com zoom na página, nada muda
+        self.assertGreater(meu.contexts[0].new_cdp_session(self.pagina).send("Page.getLayoutMetrics")["cssVisualViewport"]["zoom"], 1.3)
+        (self.raiz / "o.json").write_text(json.dumps(self.ordem), encoding="utf-8")
+        r = programa_abu("executar", "--arquivo", str(self.raiz / "o.json"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.estado()["itens"][2]["musica"]["db"], -40)
 
     def test_escolhe_a_janela_do_abu(self):
         dados = {"navegador": "msedge", "meu_navegador": True, "pasta_do_navegador": str(self.raiz)}
@@ -382,6 +391,7 @@ class Testes(unittest.TestCase):
         (base / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
         (base / "lista.json").write_text(json.dumps(lista), encoding="utf-8")
         respostas, texto, tela = iter(respostas), [], io.StringIO()
+        tela.isatty = lambda: True
 
         def responder(pedido):
             texto.append(pedido)
@@ -404,6 +414,43 @@ class Testes(unittest.TestCase):
         ordem = {**self.ordem, "ordem_id": ident}
         del ordem["elegibilidade"]
         return {"nome": "Cola", "ordem": ordem, **mudancas}
+
+    def test_entrar_so_chama_o_titular_se_pedir_login(self):
+        pedidos, saida, certa = [], io.StringIO(), self.cfg["url_rascunhos"]
+        with contextlib.redirect_stdout(saida):
+            abu.entrar(self.pagina, self.cfg, "@teste", self.raiz, None, None)
+            self.cfg["url_rascunhos"] = certa.replace("/estudio_falso", "/login/estudio_falso")
+
+            def logar(texto):
+                pedidos.append(texto)
+                self.cfg["url_rascunhos"] = certa
+                self.pagina.goto(certa)
+            abu.entrar(self.pagina, self.cfg, "@teste", self.raiz, None, logar)
+            self.assertEqual(len(pedidos), 2)
+            self.montar(conta="@outra")  # conta errada: a janela continua aberta para trocar
+
+            def trocar(texto):
+                pedidos.append(texto)
+                self.montar()
+                return ""
+            abu.entrar(self.pagina, self.cfg, "@teste", self.raiz, trocar, None)
+            self.assertIn("Conta errada", pedidos[-1])
+            self.montar(conta="@outra")
+            with self.assertRaisesRegex(t.Parar, "Conta errada"):
+                abu.entrar(self.pagina, self.cfg, "@teste", self.raiz, lambda _: "p", None)
+        self.assertEqual(saida.getvalue().count("Conta confirmada: @teste"), 3)
+
+    def test_assistente_espera_fechar_a_outra_janela(self):
+        outra = abu.Trava(self.raiz / "dados" / "robo.lock").__enter__()
+
+        def fechar():
+            outra.__exit__()
+            return ""
+        with mock.patch.object(assistente, "conduzir", lambda *_: 0), mock.patch.object(assistente, "mostrar_na_tela", lambda: True), \
+                mock.patch.object(abu, "PASTA", self.raiz), mock.patch("builtins.input", lambda _: fechar()):
+            (self.raiz / "config.json").write_text(json.dumps({**self.cfg, "pasta_dados": str(self.raiz / "dados")}), encoding="utf-8")
+            self.assertEqual(assistente.main(), 0)
+        self.assertTrue(outra.arquivo.closed)
 
     def test_assistente_inclui_todos(self):
         outra = self.raiz / "SLOT_07_20h30_SKU_062_FITA"
@@ -674,6 +721,75 @@ class Testes(unittest.TestCase):
                 self.assertEqual(saida, 0, r.get("erro"))
                 self.assertTrue(any("Novos recursos de edição" in a for a in r["avisos"]), r["avisos"])
                 self.assertEqual(self.estado()["itens"][2]["musica"]["db"], -40)
+
+    NOVIDADE = {"texto": "Novos recursos de edição adicionados ao Studio", "botao": "Entendi"}
+
+    def test_aviso_em_qualquer_momento(self):
+        """O aviso pode aparecer entre dois passos: no mouse sobre a capa, com papel de diálogo, com caixinha de marcar."""
+        for n, aviso in enumerate(({"ms": 300}, {"ms": 900}, {"ms": 300, "papel": 1}, {"ms": 1, "papel": 1, "xis": 1},
+                                   {"ms": 600, "texto": "Recursos exclusivos <input type=checkbox> não mostrar novamente"})):
+            with self.subTest(aviso):
+                self.montar(aviso={**self.NOVIDADE, **aviso})
+                r, saida = self.rodar(ordem_id=f"T-{n}")
+                self.assertEqual(saida, 0, r.get("erro"))
+                self.assertEqual(self.estado().get("clicou_aviso"), "Entendi")
+                self.assertTrue(any("fechei um aviso" in a for a in r["avisos"]))
+                p.Diario(self.raiz).liberar("@teste", "INCLUSAO", "teste")
+                self.setUp()
+
+    def test_aviso_desconhecido_espera_o_titular(self):
+        for n, papel in enumerate((0, 1)):
+            with self.subTest(papel):
+                self.cfg["tempos_s"]["titular"] = 5
+                self.montar(aviso={**self.NOVIDADE, "botao": "Experimentar", "ms": 300, "papel": papel})
+                falas = []
+
+                def titular(texto):
+                    falas.append(texto)
+                    if texto:
+                        self.pagina.evaluate("setTimeout(() => document.querySelector('#aviso').remove(), 1200)")
+                plano = p.preparar({**self.ordem, "ordem_id": f"T-{n}"}, self.cfg)
+                estudio = t.Estudio(self.cfg, "@teste", self.pagina, self.raiz)
+                estudio.titular = titular
+                r, saida = abu.Execucao(self.cfg, plano, estudio, p.Diario(self.raiz), "pacote").executar()
+                self.assertEqual(saida, 0, r.get("erro"))
+                self.assertIn("Novos recursos", falas[0])
+                self.assertIsNone(falas[1])
+                self.assertGreater(estudio.pausado, 1)
+                self.assertNotIn("clicou_aviso", self.estado())
+                self.setUp()
+
+    def test_digitar_nao_aciona_botao_de_aviso(self):
+        self.cfg["ritmo_digitacao_ms"] = 15
+        for ms in (1500, 2000, 2600):
+            with self.subTest(ms):
+                self.montar(aviso={"texto": "Aceite os novos termos", "botao": "Aceitar e ativar", "ms": ms, "foco": 1, "papel": 1})
+                self.rodar(ordem_id=f"T-{ms}")
+                self.assertNotIn("clicou_aviso", self.estado())
+                p.Diario(self.raiz).liberar("@teste", "INCLUSAO", "teste")
+                self.setUp()
+                self.cfg["ritmo_digitacao_ms"] = 15
+
+    def test_nunca_fecha_aviso_serio(self):
+        for aviso in ({"texto": "By continuing you agree to the updated Terms of Service", "botao": "Got it"},
+                      {"texto": "Your draft will be deleted permanently", "botao": "OK"},
+                      {"texto": "Sair do editor? As alterações não salvas serão perdidas", "botao": "OK", "xis": 1},
+                      {"texto": "Tudo certo por aqui", "botao": "OK", "xis": 1},
+                      {"texto": "Aceite os novos termos <button>Recusar</button>", "botao": "OK", "rodape": 1},
+                      {"texto": "Novo recurso", "botao": "Ativar"}):
+            with self.subTest(aviso):
+                self.revisao(["musica"])
+                self.pagina.evaluate("a => { const e = JSON.parse(localStorage.estado); e.aviso = a; localStorage.estado = JSON.stringify(e); }",
+                                     {**aviso, "ms": 1})
+                estudio = t.Estudio(self.cfg, "@teste", self.pagina, self.raiz)
+                titulos = estudio.rascunhos()
+                with contextlib.suppress(t.FalhaNoItem):
+                    estudio.abrir_rascunho(2, titulos[2])
+                self.pagina.locator("[data-e2e=guia]").wait_for(timeout=1000)
+                with contextlib.suppress(t.FalhaNoItem):
+                    estudio.conferir_tela()
+                self.assertEqual(self.pagina.locator("[data-e2e=guia]").count(), 1)
+                self.assertNotIn("clicou_aviso", self.estado())
 
     def test_aviso_que_pede_decisao_para(self):
         self.revisao(["musica"], falha="aviso_serio")

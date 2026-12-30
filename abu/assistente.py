@@ -53,6 +53,19 @@ def chamar(*argumentos):
         return {"motivos": [(motivo or texto).strip().encode("ascii", "replace").decode("unicode_escape") or "sem resposta"]}, codigo
 
 
+def preparar_janela(ligar):
+    """Windows: impede o notebook de dormir e o clique na janela preta de congelar o robô."""
+    with contextlib.suppress(Exception):
+        import ctypes
+        nucleo = ctypes.windll.kernel32
+        nucleo.SetThreadExecutionState(ctypes.c_uint(0x80000003 if ligar else 0x80000000))
+        if ligar:
+            nucleo.GetStdHandle.restype = ctypes.c_void_p
+            teclado, modo = ctypes.c_void_p(nucleo.GetStdHandle(ctypes.c_uint(0xFFFFFFF6))), ctypes.c_uint()
+            if nucleo.GetConsoleMode(teclado, ctypes.byref(modo)):
+                nucleo.SetConsoleMode(teclado, ctypes.c_uint(modo.value & ~0x40 | 0x80))
+
+
 def pendentes(lista, diario, conta):
     """Devolve (itens a fazer, itens que só o titular pode conferir).
 
@@ -239,6 +252,29 @@ def main():
     config = json.loads((abu.PASTA / "config.json").read_text(encoding="utf-8"))
     lista = preparo.ler_json(abu.PASTA / "lista.json") or []
     pasta_dados = Path(os.path.expandvars(config["pasta_dados"]))
+    try:
+        preparo.conferir_disco(pasta_dados.anchor or "/", config["regras"].get("disco_minimo_gib", 10))
+    except preparo.Recusa as recusa:
+        print(f"PARADO: pouco espaço no disco C: {recusa}. Libere espaço e abra de novo.")
+        return 2
+    while True:
+        try:
+            with abu.Trava(pasta_dados / "robo.lock"):  # nenhuma execução presa em outra janela
+                unica = abu.Trava(pasta_dados / "assistente.lock").__enter__()
+            break
+        except Parar:
+            input("\nHá OUTRA janela preta do ABU aberta. Feche as outras, deixe só esta e aperte Enter: ")
+    preparar_janela(True)
+    abu.TITULAR = abu.chamar_titular
+    try:
+        return conduzir(config, lista, pasta_dados)
+    finally:
+        abu.TITULAR = None
+        preparar_janela(False)
+        unica.__exit__()
+
+
+def conduzir(config, lista, pasta_dados):
     diario = preparo.Diario(pasta_dados)
     contas = list(config["contas"])
     for n, conta in enumerate(contas, 1):
@@ -259,6 +295,10 @@ def main():
     if not itens:
         print("Não há itens para o robô fazer nesta conta.")
         return 0
+    print("\nAbrindo o TikTok para confirmar a conta...")
+    codigo = abu.main(["entrar", "--conta", conta])  # à vista: é aqui que o titular entra na conta ou libera o navegador
+    if codigo:
+        return codigo
 
     modo = escolha("\n1 = ENSAIO em um rascunho que já existe (nada é salvo)\n2 = Fazer UM item\n"
                    "3 = Fazer TODOS os itens abertos, em ordem de horário\nEscolha: ", ["1", "2", "3"])
@@ -301,17 +341,16 @@ def main():
         if codigo:
             contar(relatorio, codigo, modo == "1")
             relatorios.append({"sku": ordem["sku"], "produto": ordem["produto"], **relatorio})
+            if codigo == 2:  # vale para a conta toda (disco, trava): não adianta seguir
+                prontos.clear()
+                break
         else:
             print("  pronto")
             prontos.append((item, ordem))
     destino = pasta_dados / "relatorios" / f"TABELA_{conta.lstrip('@')}_{agora:%Y%m%d_%H%M%S}.csv"
     if prontos:
-        try:
-            abu.pedir_navegador(config["contas"][conta], conta)
-        except Parar as erro:
-            print(f"PARADO: {erro}")
-            return 2
-        print("\nAgora é com o robô. Deixe o notebook ligado na tomada e não use a janela do navegador até o fim.")
+        print("\nAgora é com o robô. Deixe o notebook na tomada, com a tampa aberta, e não use a janela do navegador.\n"
+              "Se eu precisar de você, esta janela apita e aparece por cima.")
     for n, (item, ordem) in enumerate(prontos, 1):
         print(f"\n[{n}/{len(prontos)}] {linha(item)}")
         relatorio, codigo = executar(ordem, pasta_dados)
@@ -327,8 +366,10 @@ def main():
         gravar_tabela(destino, relatorios)
         print(f"\nTabela para abrir no Excel: {destino}")
     print(f"Fotos de cada passo: {pasta_dados / 'evidencias'}")
-    if any(r.get("erro") or r.get("motivos") for r in relatorios) and hasattr(os, "startfile"):
-        os.startfile(pasta_dados / "evidencias") if (pasta_dados / "evidencias").is_dir() else None
+    fotos = [e for r in relatorios if r.get("erro") for e in r.get("evidencias", []) if Path(e).is_file()]
+    if fotos and hasattr(os, "startfile"):
+        print("Abri a foto da tela em que ele parou. Mande essa imagem e a desta janela.")
+        os.startfile(fotos[-1])
     return codigo
 
 

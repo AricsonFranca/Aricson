@@ -22,8 +22,9 @@ SINAIS_DE_BLOQUEIO = re.compile(r"captcha|verifique para continuar|verify to con
                                 r"|arraste o controle|drag the slider", re.I)
 # Avisos de novidade do Studio: só fecha quando o único botão com texto é um destes e nada no aviso pede uma decisão.
 FECHAR_AVISO = re.compile(r"\W*(entendi|entendido|ok|ok,? entendi|certo|fechar|got it|close)\W*", re.I)
-AVISO_SERIO = re.compile(r"termos|pol[ií]tica|concord|aceit|consent|permiss|autoriz|pagamento|taxa|viola|suspen|restri|exclu"
-                         r"|descart|apag|erro|falh|n[ãa]o (foi|é) poss", re.I)
+AVISO_SERIO = re.compile(r"termos|\bterms|pol[ií]tic|policy|concord|agree|aceit|accept|consent|permiss|permit|autoriz|pagamento|payment"
+                         r"|cobran|taxa de (servi|comiss)|viola|suspen|(foi|está|será) restri|exclu[ií]|exclus[ãa]o|delet|descart|discard"
+                         r"|apag|remov|perd|\blos[et]|\berro\b|falh|n[ãa]o (foi|é) poss|sair|confirm|regras|diretriz|\?", re.I)
 MESES = ("janeiro", "fevereiro", "marco", "abril", "maio", "junho", "julho", "agosto", "setembro",
          "outubro", "novembro", "dezembro")
 MARCACOES = {"divulgacao": True, "sua_marca": False, "conteudo_marca": True, "ia": True, "publico_18": False}
@@ -164,15 +165,25 @@ AVISO = """() => {
   for (const b of [...document.querySelectorAll('button,[role=button]')].filter(visivel)) {
     const r = b.getBoundingClientRect(), topo = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
     if (!topo || !b.contains(topo) || !(b.innerText || '').trim()) continue;
-    let caixa = b.closest('[role=dialog],[role=alertdialog],[aria-modal=true]');
-    for (let p = b.parentElement; !caixa && p && p !== document.body; p = p.parentElement)
-      if (getComputedStyle(p).position === 'fixed') caixa = p;
-    if (!caixa || caixa.querySelector('[data-e2e],input,textarea,select,[contenteditable=true]')) continue;
-    const botoes = [...caixa.querySelectorAll('button,[role=button],a')].filter(e => visivel(e) && (e.innerText || '').trim());
-    if (botoes.length === 1) return {botao: b, texto: caixa.innerText.trim()};
+    let caixa = null;  // a caixa mais de fora: o rodapé sozinho esconderia o texto e os outros botões
+    for (let p = b.parentElement; p && p !== document.body; p = p.parentElement)
+      if (p.matches('[role=dialog],[role=alertdialog],[aria-modal=true]') || getComputedStyle(p).position === 'fixed') caixa = p;
+    if (!caixa || caixa.querySelector('input:not([type=checkbox]),textarea,select,[contenteditable=true],[data-e2e=post_video_button],'
+      + '[data-e2e=save_draft_button]')) continue;
+    const todos = [...caixa.querySelectorAll('button,[role=button],a')].filter(visivel), botoes = todos.filter(e => (e.innerText || '').trim());
+    if (botoes.length === 1) return {botao: b, texto: caixa.innerText.trim(), xis: todos.length > 1};
   }
   return null;
 }"""
+# O que está por cima do elemento, se houver.
+POR_CIMA = """e => { const r = e.getBoundingClientRect(), c = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+  return c && !e.contains(c) && !c.contains(e) ? (c.innerText || c.className || c.tagName || 'outra janela') : ''; }"""
+# Enquanto o robô digita, nenhuma tecla aciona botão de uma janela que apareça no meio.
+PRENDER_TECLAS = """e => { window.__abu_teclas && window.__abu_teclas();
+  const g = v => { if (!e.contains(v.target) && v.target.closest && v.target.closest('button,a,input,[role=button],[role=dialog],[aria-modal=true]')) {
+    v.preventDefault(); v.stopImmediatePropagation(); } };
+  for (const t of ['keydown', 'keypress', 'keyup']) window.addEventListener(t, g, true);
+  window.__abu_teclas = () => { for (const t of ['keydown', 'keypress', 'keyup']) window.removeEventListener(t, g, true); delete window.__abu_teclas; }; }"""
 IMAGEM = """e => [...e.querySelectorAll('img'), ...e.querySelectorAll('*'), e].map(x => x.currentSrc || x.src
   || (getComputedStyle(x).backgroundImage.match(/url\\((.+)\\)/) || [])[1]).filter(Boolean)[0] || ''"""
 # Só a estrutura dos elementos visíveis: sem cookies, senhas ou parâmetros de endereço.
@@ -206,10 +217,13 @@ class Estudio:
         self.sel = config["seletores"]
         self.pasta = Path(pasta_dados)
         self.tempos = {"tela": 30, "curto": 5, "pausa": 1.5, "upload": 420, "processar": 150, "verificar": 240,
-                       "favoritos": 12, "rolar": 8, "reler": 10, **config.get("tempos_s", {})}
+                       "favoritos": 12, "rolar": 8, "reler": 10, "titular": 600, **config.get("tempos_s", {})}
         self.prazo = float("inf")  # Execucao define: nenhuma espera passa do tempo total da execução
         self.conta_conferida = False
         self.avisos_fechados = []
+        self.destravados = 0  # avisos resolvidos, pelo robô ou pelo titular: vale tentar o passo de novo
+        self.titular = None  # função que chama o titular na janela preta; None = ninguém por perto
+        self.pausado = 0  # segundos esperando o titular: não contam no tempo da execução
         pagina.set_default_timeout(self.tempos["tela"] * 1000)
 
     # --- utilidades -------------------------------------------------------
@@ -245,30 +259,51 @@ class Estudio:
             raise Parar(f"Clique proibido bloqueado: {texto.strip()[:80]!r}")
         if elemento.evaluate("(e, s) => !!e.closest(s) || !!e.querySelector(s)", BOTAO_FINAL):
             raise Parar("Clique proibido bloqueado: botão final de publicação")
-        fechados = len(self.avisos_fechados)
+        self.agir(elemento, elemento.click, f"clicar em {texto.strip()[:60]!r}")
+
+    def agir(self, elemento, acao, o_que):
+        """Faz a ação do mouse. Se algo estiver por cima, fecha o aviso ou pede ao titular, e tenta de novo."""
+        antes = self.destravados
         try:
-            elemento.click()
+            return acao()
         except Exception:
             self.conferir_tela()
-            if len(self.avisos_fechados) > fechados:  # era só um aviso do TikTok por cima
-                return self.clicar(elemento, conteudo)
-            por_cima = elemento.evaluate("""e => { const r = e.getBoundingClientRect(),
-                c = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
-                return c && !e.contains(c) ? (c.innerText || c.className || c.tagName) : ''; }""")
-            raise FalhaNoItem(f"Não consegui clicar em {texto.strip()[:60]!r}" + (
-                f": está coberto por {str(por_cima)[:120]!r}. Se for um aviso, abra o 1_INSTALAR_E_ENTRAR.bat e feche-o" if por_cima else ""))
+            if self.destravados > antes:  # era só um aviso do TikTok na frente
+                return self.agir(elemento, acao, o_que)
+            por_cima = " ".join(str(elemento.evaluate(POR_CIMA)).split())[:200]
+            if por_cima and self.pedir_ao_titular(lambda: not elemento.evaluate(POR_CIMA), por_cima):
+                return self.agir(elemento, acao, o_que)
+            raise FalhaNoItem(f"Não consegui {o_que}" + (f": está coberto por {por_cima[:120]!r}. Mande a foto da tela" if por_cima else ""))
+
+    def pedir_ao_titular(self, resolvido, texto):
+        """Um aviso que o robô não pode fechar: quem decide é o titular, e o robô continua de onde estava."""
+        if not self.titular or not self.tempos["titular"]:
+            return False
+        self.foto("esperando_o_titular")
+        self.titular(f"O TikTok abriu um aviso que eu não posso fechar: {texto[:200]!r}\n"
+                     "    Feche VOCÊ esse aviso na janela do navegador e não mexa em mais nada. Eu continuo sozinho.")
+        inicio, certo = time.monotonic(), False
+        while not certo and time.monotonic() - inicio < self.tempos["titular"]:
+            self.pagina.wait_for_timeout(300)
+            certo = resolvido()
+        parado = time.monotonic() - inicio
+        self.pausado += parado
+        self.prazo += parado
+        self.titular(None)
+        self.destravados += certo
+        return certo
 
     def todos(self, nome):
         return self.pagina.locator(self.sel[nome])
 
     def unico(self, nome, dentro=None, visivel=True):
         achados = (dentro or self.pagina).locator(self.sel[nome])
-        fechados = len(self.avisos_fechados)
+        antes = self.destravados
         try:
             achados.first.wait_for(state="visible" if visivel else "attached")
         except Exception:
             self.conferir_tela()
-            if len(self.avisos_fechados) > fechados:
+            if self.destravados > antes:
                 return self.unico(nome, dentro, visivel)
             raise FalhaNoItem(f"'{nome}' não apareceu na tela")
         if achados.count() != 1:
@@ -284,12 +319,24 @@ class Estudio:
     def conferir_tela(self):
         """Login, captcha ou uma janela que o robô não conhece."""
         if "/login" in self.pagina.url:
-            raise Parar("Sessão sem login. Abra o 1_INSTALAR_E_ENTRAR.bat e entre de novo.")
+            raise Parar("Sessão sem login. Abra o ABU.bat de novo e entre na conta quando ele pedir.")
         if SINAIS_DE_BLOQUEIO.search(self.pagina.locator("body").inner_text()):
-            raise Parar("O TikTok pediu verificação. Resolva manualmente; o robô não tenta contornar.")
+            if not self.pedir_ao_titular(lambda: not SINAIS_DE_BLOQUEIO.search(self.pagina.locator("body").inner_text()),
+                                         "verificação de segurança do TikTok"):
+                raise Parar("O TikTok pediu verificação. Resolva manualmente; o robô não tenta contornar.")
         self.fechar_avisos()
         janela = self.pagina.locator(f"{self.sel['janela']} >> visible=true")
-        if janela.count():
+
+        def fechou():
+            self.fechar_avisos()  # a janela pode estar ainda entrando ou saindo da tela
+            return not janela.count()
+        if not janela.count():
+            return
+        try:
+            self.esperar(fechou, self.tempos["curto"], "")
+        except FalhaNoItem:
+            if self.pedir_ao_titular(lambda: not janela.count(), " ".join(janela.first.inner_text().split())):
+                return
             raise FalhaNoItem(f"Janela inesperada: {' '.join(janela.first.inner_text().split())[:200]!r}")
 
     def fechar_avisos(self):
@@ -300,10 +347,13 @@ class Estudio:
             if not botao:
                 return
             texto = " ".join(achado.get_property("texto").json_value().split())
-            if not FECHAR_AVISO.fullmatch(botao.inner_text().strip()) or AVISO_SERIO.search(texto):
+            rotulo = botao.inner_text().strip()
+            so_ok = re.fullmatch(r"\W*ok\W*", rotulo, re.I) and achado.get_property("xis").json_value()  # X e OK: parece confirmação
+            if not FECHAR_AVISO.fullmatch(rotulo) or AVISO_SERIO.search(texto) or so_ok or len(texto) <= len(rotulo) + 5:
                 return
             self.foto("aviso_do_tiktok")
             self.avisos_fechados.append(texto[:200])
+            self.destravados += 1
             botao.click()
             try:
                 self.esperar(lambda: not botao.is_visible(), self.tempos["curto"], "")
@@ -484,23 +534,38 @@ class Estudio:
         return int(re.match(r"\s*(\d+)", self.unico("contador").inner_text())[1])
 
     def escrever_descricao(self, texto):
-        for tentativa in (1, 2):
-            self.clicar(self.unico("descricao"), conteudo=True)
+        campo = self.unico("descricao")
+        campo.evaluate(PRENDER_TECLAS)
+        try:
+            return self._digitar_descricao(campo, texto)
+        finally:
+            self.pagina.evaluate("window.__abu_teclas && window.__abu_teclas()")
+
+    def _digitar_descricao(self, campo, texto):
+        def no_campo():
+            return campo.evaluate("e => e.contains(document.activeElement)")
+        for tentativa in (1, 2, 3):
+            self.clicar(campo, conteudo=True)
             self.pagina.keyboard.press("Control+A")
             self.pagina.keyboard.press("Backspace")
             self.pausa()
             if self.descricao():
                 continue
             for n, linha in enumerate(texto.split("\n")):
+                if not no_campo():
+                    break
                 if n:
                     self.pagina.keyboard.press("Enter")
                 for palavra in re.findall(r"\S+\s*", linha):
+                    if not no_campo():  # uma janela tomou o teclado: para, trata a tela e recomeça
+                        break
                     # O espaço depois da hashtag fecha a lista de sugestões sem escolher nenhuma.
                     self.pagina.keyboard.type(palavra if palavra[-1].isspace() or "#" not in palavra else palavra + " ",
                                               delay=self.cfg.get("ritmo_digitacao_ms", 15))
             self.pausa()
             if self.descricao() == texto and self.contador() > 0:
                 return
+            self.conferir_tela()
         raise FalhaNoItem(f"A Descrição não ficou igual ao texto aprovado: {self.descricao()[:120]!r}")
 
     def capa(self):
@@ -509,7 +574,9 @@ class Estudio:
     def trocar_capa(self, caminho):
         # Primeiro espera a imagem automática assentar: ela não pode ser confundida com a capa enviada.
         antes = self.estavel(self.capa, self.tempos["curto"])
-        self.unico("area_capa").hover()
+        self.conferir_tela()
+        area = self.unico("area_capa")
+        self.agir(area, area.hover, "passar o mouse na capa")
         self.clicar(self.unico("editar_capa"))
         botoes = self.todos("botoes_capa")
         botoes.first.wait_for(state="visible")
@@ -713,7 +780,7 @@ class Estudio:
             if self.volume(nome) == valor:
                 return
             campo = self.unico("campo_db")
-            campo.click()
+            self.agir(campo, campo.click, "clicar no campo de volume")
             campo.press("Control+A")
             campo.press_sequentially(f"{valor:g}")
             campo.press(tecla)
@@ -756,7 +823,7 @@ class Estudio:
             raise FalhaNoItem("Já existe música na linha do tempo; não incluo outra")
         item = self.pagina.locator(f"{self.sel['painel_favoritos']} [data-item-id=\"{faixa['id']}\"]")
         item.scroll_into_view_if_needed()
-        item.hover()
+        self.agir(item, item.hover, "passar o mouse na música")
         self.clicar(self.unico("mais_favorito", item))
         self.unico("barra_musica")
         self.pausa(2)

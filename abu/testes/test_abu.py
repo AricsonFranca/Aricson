@@ -6,9 +6,11 @@ import io
 import json
 import os
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -286,6 +288,57 @@ class Testes(unittest.TestCase):
         r, saida = self.rodar(dispensa_48h="titular")
         self.assertEqual(saida, 0, r.get("erro"))
         self.assertTrue(any("dispensado" in a for a in r["avisos"]))
+
+    def test_navegador_do_titular(self):
+        """Liga em um navegador já aberto, trabalha em aba própria e deixa o navegador e as outras abas como estavam."""
+        perfil = self.raiz / "User Data"
+        (perfil / "Default").mkdir(parents=True)
+        programa = os.environ.get("ROBO_TESTE_CHROMIUM") or self.pw.chromium.executable_path
+
+        def abrir():
+            (perfil / "DevToolsActivePort").unlink(missing_ok=True)
+            processo = subprocess.Popen([programa, "--headless=new", "--no-sandbox", "--no-first-run", "--remote-debugging-port=0",
+                                         f"--user-data-dir={perfil}", "about:blank"], env={**os.environ, "TZ": "America/Sao_Paulo"},
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            for _ in range(80):
+                if (perfil / "DevToolsActivePort").exists():
+                    break
+                time.sleep(0.1)
+            self.addCleanup(processo.wait)
+            self.addCleanup(processo.terminate)
+            return processo
+
+        def programa_abu(*args, entrada=""):
+            return subprocess.run([sys.executable, str(AQUI.parent / "abu.py"), *args, "--config", str(self.raiz / "c.json")],
+                                  input=entrada, capture_output=True, text=True, timeout=60)
+        self.cfg["contas"]["@teste"].update(navegador="chrome", meu_navegador=True, pasta_do_navegador=str(perfil))
+        (self.raiz / "c.json").write_text(json.dumps({**self.cfg, "pasta_dados": str(self.raiz / "dados")}), encoding="utf-8")
+        r = programa_abu("entrar", "--conta", "@teste", entrada="\n\n\n")  # navegador fechado: explica o que fazer
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("chrome://inspect/#remote-debugging", r.stdout)
+
+        processo = abrir()
+        porta = (perfil / "DevToolsActivePort").read_text().split()[0]
+        meu = self.pw.chromium.connect_over_cdp(f"http://127.0.0.1:{porta}")
+        self.addCleanup(meu.close)
+        self.pagina = meu.contexts[0].new_page()
+        self.revisao(["musica"])
+        r = programa_abu("entrar", "--conta", "@teste", entrada="\n")
+        self.assertIn("Conta confirmada: @teste. Rascunhos lidos: 3", r.stdout, r.stderr)
+        (self.raiz / "o.json").write_text(json.dumps(self.ordem), encoding="utf-8")
+        r = programa_abu("executar", "--arquivo", str(self.raiz / "o.json"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.estado()["itens"][2]["musica"]["db"], -40)
+        self.assertIsNone(processo.poll())
+        self.assertEqual(len(meu.contexts[0].pages), 2)  # as duas de antes; a do robô foi fechada
+        meu.close()
+        processo.terminate()
+        processo.wait()
+        preferencias = json.loads((perfil / "Default" / "Preferences").read_text(encoding="utf-8"))
+        preferencias.setdefault("partition", {})["default_zoom_level"] = {"x": 2.0}
+        (perfil / "Default" / "Preferences").write_text(json.dumps(preferencias), encoding="utf-8")
+        abrir()
+        self.assertIn("com zoom", programa_abu("entrar", "--conta", "@teste", entrada="\n").stderr)
 
     # --- assistente
     def assistente(self, respostas, lista):

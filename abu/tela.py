@@ -363,7 +363,9 @@ class Estudio:
         achadas = {(perfil.nth(i).get_attribute("href") or "").split("?")[0].rstrip("/").rsplit("/", 1)[-1]
                    for i in range(perfil.count())}
         if achadas != {self.conta}:
-            raise Parar(f"Conta errada: esperava {self.conta}, a tela mostra {sorted(achadas)}")
+            raise Parar(f"Conta errada: esperava {self.conta}, a tela mostra {sorted(achadas)}" + (
+                ". Feche os outros perfis do navegador e deixe aberto só o que está nesta conta"
+                if self.dados_conta.get("meu_navegador") else ""))
         self.pagina.keyboard.press("Escape")
         if self.pagina.evaluate("new Date().getTimezoneOffset()") != 180:
             raise Parar("O computador não está no horário de Brasília (GMT-3)")

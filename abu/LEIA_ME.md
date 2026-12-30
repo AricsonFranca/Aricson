@@ -62,3 +62,9 @@ Nunca envie ao Git o `config.json`, as ordens, os `.bat` nem as pastas `perfis` 
 
 Testes: `python -m unittest`, dentro da pasta `testes`
 (`ROBO_TESTE_CHROMIUM` aponta para outro Chromium, se necessário).
+
+## Navegador do titular
+
+Com `"meu_navegador": true` na conta, o ABU liga no Chrome/Edge que você já deixou aberto e conectado, em vez de usar um perfil próprio.
+Em `chrome://inspect/#remote-debugging` (ou `edge://inspect/#remote-debugging`), marque a permissão e clique em Permitir quando o navegador perguntar.
+O ABU trabalha só na aba que ele abre e a fecha no fim. A permissão, porém, alcança o navegador inteiro: desmarque-a quando terminar.

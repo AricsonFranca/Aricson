@@ -14,6 +14,7 @@ Comandos:
 Códigos de saída: 0 = ok, 1 = falha neste item, 2 = parada: não siga com outros itens desta conta.
 """
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -564,6 +565,91 @@ def abrir_navegador(pw, config, conta, pasta_dados):
         locale="pt-BR", chromium_sandbox=True, args=["--start-maximized"])
 
 
+LIGADOS = {}  # navegador do titular: uma conexão só por execução, para o Chrome pedir a autorização uma vez
+COMO_LIBERAR = ("Não consegui usar o seu {0}. Nele, digite na barra de endereço {1}://inspect/#remote-debugging e marque "
+                "'Allow remote debugging for this browser instance' (Permitir depuração remota). Deixe o {0} aberto e, "
+                "quando ele perguntar, clique em Permitir")
+
+
+def nomes_do_navegador(dados):
+    return ("Edge", "edge") if dados["navegador"] == "msedge" else ("Chrome", "chrome")
+
+
+def conectar(dados):
+    """Usa o navegador que o titular já deixou aberto e autorizou. O ABU só trabalha na aba que ele mesmo abre."""
+    from urllib.parse import quote
+    from playwright.sync_api import sync_playwright
+    from tela import Parar
+    canal = dados["navegador"]
+    if canal in LIGADOS and LIGADOS[canal][1].is_connected():
+        return LIGADOS[canal][1].contexts[0]
+    desconectar()
+    endereco = f"remote-debugging://{canal}" + (
+        f"?userDataDir={quote(dados['pasta_do_navegador'], safe='')}" if dados.get("pasta_do_navegador") else "")
+    pw = sync_playwright().start()
+    try:
+        navegador = pw.chromium.connect_over_cdp(endereco, is_local=True, no_defaults=True, timeout=120_000)
+    except Exception as erro:
+        pw.stop()
+        raise Parar(f"{COMO_LIBERAR.format(*nomes_do_navegador(dados))}. Detalhe: {str(erro).split(chr(10))[0][:160]}")
+    LIGADOS[canal] = pw, navegador
+    return navegador.contexts[0]
+
+
+def pedir_navegador(dados, aguardar=input):
+    """Com o titular presente: liga no navegador dele, explicando o que falta. Não faz nada no perfil próprio do robô."""
+    from tela import Parar
+    if not dados.get("meu_navegador"):
+        return
+    nome = nomes_do_navegador(dados)[0]
+    for falta in (2, 1, 0):
+        print(f"Vou usar o seu {nome}, que precisa estar aberto. Se ele perguntar, clique em Permitir (Allow).")
+        try:
+            conectar(dados)
+            return
+        except Parar as erro:
+            if not falta:
+                raise
+            aguardar(f"{erro}\nDepois aperte Enter aqui para tentar de novo: ")
+
+
+def desconectar():
+    """Solta o navegador do titular, que continua aberto com as abas dele."""
+    while LIGADOS:
+        try:
+            LIGADOS.popitem()[1][0].stop()
+        except Exception:
+            pass  # navegador já fechado
+
+
+@contextlib.contextmanager
+def aba_do_robo(config, conta, pasta_dados):
+    dados = config["contas"][conta]
+    if dados.get("meu_navegador"):
+        from tela import Parar
+        contexto = conectar(dados)
+        pagina = contexto.new_page()
+        try:
+            pagina.goto(config["url_rascunhos"], wait_until="domcontentloaded")
+            medidas = contexto.new_cdp_session(pagina).send("Page.getLayoutMetrics")
+            if abs(medidas["cssVisualViewport"].get("zoom", 1) - 1) > 0.01:  # com zoom, os cliques podem sair do lugar
+                raise Parar("O TikTok está com zoom no seu navegador. Abra o TikTok, aperte Ctrl e 0 (zero) e tente de novo")
+            yield pagina
+        finally:
+            with contextlib.suppress(Exception):
+                pagina.close()
+        return
+    from playwright.sync_api import sync_playwright
+    desconectar()  # só uma ligação do Playwright por vez
+    with sync_playwright() as pw:
+        contexto = abrir_navegador(pw, config, conta, pasta_dados)
+        try:
+            yield contexto.pages[0] if contexto.pages else contexto.new_page()
+        finally:
+            with contextlib.suppress(Exception):  # janela já fechada: o resultado do item não pode se perder por isso
+                contexto.close()
+
+
 def entrar(pagina, config, conta, pasta_dados, aguardar=input):
     """Login manual; ao final confirma a conta, para descobrir problemas com você presente."""
     from tela import Estudio
@@ -634,25 +720,18 @@ def main(argv=None):
         if a.comando == "entrar" and a.conta not in config["contas"]:
             raise Parar(f"Conta desconhecida. Opções: {', '.join(config['contas'])}")
 
-        from playwright.sync_api import sync_playwright
         with Trava(pasta_dados / "robo.lock"):
             plano = planejar(config, pasta_dados, a.arquivo, a.arquivo_sha256) if a.comando == "executar" else None
             conta = plano["conta"] if plano else a.conta
-            with sync_playwright() as pw:
-                contexto = abrir_navegador(pw, config, conta, pasta_dados)
-                try:
-                    pagina = contexto.pages[0] if contexto.pages else contexto.new_page()
-                    if not plano:
-                        entrar(pagina, config, conta, pasta_dados)
-                        return 0
-                    limpar_antigos(pasta_dados / "evidencias")
-                    relatorio, saida = Execucao(config, plano, Estudio(config, conta, pagina, pasta_dados),
-                                                preparo.Diario(pasta_dados), pacote, comeco).executar()
-                finally:
-                    try:
-                        contexto.close()
-                    except Exception:
-                        pass  # janela já fechada: o resultado do item não pode se perder por isso
+            if not plano:
+                pedir_navegador(config["contas"][conta])
+            with aba_do_robo(config, conta, pasta_dados) as pagina:
+                if not plano:
+                    entrar(pagina, config, conta, pasta_dados)
+                    return 0
+                limpar_antigos(pasta_dados / "evidencias")
+                relatorio, saida = Execucao(config, plano, Estudio(config, conta, pagina, pasta_dados),
+                                            preparo.Diario(pasta_dados), pacote, comeco).executar()
         mostrar(relatorio)
         return saida
     except preparo.Recusa as recusa:
@@ -667,4 +746,8 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        codigo = main()
+    finally:
+        desconectar()
+    sys.exit(codigo)

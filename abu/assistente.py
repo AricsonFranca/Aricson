@@ -16,6 +16,7 @@ from pathlib import Path
 
 import abu
 import preparo
+from tela import Parar
 
 CORRECOES_DO_ENSAIO = ["descricao", "capa", "musica", "volume", "marcacoes", "horario"]
 TROCADO = "arquivo diferente do que foi auditado"
@@ -305,6 +306,11 @@ def main():
             prontos.append((item, ordem))
     destino = pasta_dados / "relatorios" / f"TABELA_{conta.lstrip('@')}_{agora:%Y%m%d_%H%M%S}.csv"
     if prontos:
+        try:
+            abu.pedir_navegador(config["contas"][conta])
+        except Parar as erro:
+            print(f"PARADO: {erro}")
+            return 2
         print("\nAgora é com o robô. Deixe o notebook ligado na tomada e não use a janela do navegador até o fim.")
     for n, (item, ordem) in enumerate(prontos, 1):
         print(f"\n[{n}/{len(prontos)}] {linha(item)}")
@@ -327,4 +333,8 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        codigo_final = main()
+    finally:
+        abu.desconectar()
+    sys.exit(codigo_final)

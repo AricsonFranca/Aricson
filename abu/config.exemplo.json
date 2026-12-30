@@ -6,6 +6,7 @@
   "contas": {
     "@sua_conta": {
       "navegador": "chrome",
+      "meu_navegador": false,
       "pausados": [
         "trecho do texto de um rascunho pausado"
       ]

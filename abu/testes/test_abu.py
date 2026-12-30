@@ -253,7 +253,7 @@ class Testes(unittest.TestCase):
 
         def apertado(tela, prazo):  # sobram poucos segundos quando a verificação começa
             execucao = self.execucao
-            execucao.limite -= execucao.sobra() - 22
+            execucao.fim_previsto -= execucao.sobra() - 22
             return original(tela, max(1, execucao.sobra() - 20))
         criar = abu.Execucao.__init__
 

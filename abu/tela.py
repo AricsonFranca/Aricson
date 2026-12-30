@@ -658,6 +658,20 @@ class Estudio:
         if self.horario() != quero:
             raise FalhaNoItem(f"O horário na tela é {self.horario()}, não {quero}")
 
+    def sem_data(self):
+        """Volta para a opção que não programa nada, para o rascunho nunca ficar com uma data pela metade."""
+        self.pagina.keyboard.press("Escape")
+        self.pausa()
+        opcao = self.unico("opcao_programar", visivel=False)
+        opcao.evaluate("""e => { const caixa = e.closest('[data-e2e="schedule_container"]') || document,
+            outras = [...caixa.querySelectorAll('input[type=radio]')].filter(x => x !== e);
+            if (outras.length !== 1 || outras[0].value === 'schedule') throw new Error('não achei a opção sem data');
+            (outras[0].closest('label') || outras[0]).click(); }""")
+        self.pausa()
+        self.conferir_tela()
+        if opcao.is_checked() or self.horario() != (None, None):
+            raise FalhaNoItem("Não consegui tirar a data que ficou errada")
+
     def _escolher_data(self, momento):
         grade = self.sel["calendario"]
         self.clicar(self.unico("campo_data"))

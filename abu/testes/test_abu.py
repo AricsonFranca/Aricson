@@ -452,6 +452,14 @@ class Testes(unittest.TestCase):
             self.assertEqual(assistente.main(), 0)
         self.assertTrue(outra.arquivo.closed)
 
+    def test_assistente_so_os_100_por_cento_aprovados(self):
+        com_duvida = self.item("L-2", perguntas=[{"texto": "Confirma?"}])
+        saida, texto = self.assistente(["1", "2", "S", "S"], [com_duvida, self.item("L-1")])
+        self.assertEqual(saida, 0, texto)
+        self.assertIn("os 1 vídeos 100% aprovados", texto)
+        self.assertIn("antes eu pergunto o que falta em 1 deles", texto)
+        self.assertEqual(self.estado()["salvamentos"], 1)
+
     def test_assistente_inclui_todos(self):
         outra = self.raiz / "SLOT_07_20h30_SKU_062_FITA"
         outra.mkdir()
@@ -484,23 +492,23 @@ class Testes(unittest.TestCase):
     def test_assistente_ensaio_e_trava(self):
         self.revisao(["musica"])
         item = self.item("R-1")
-        saida, texto = self.assistente(["1", "1", "1", "S", "S"], [item])
+        saida, texto = self.assistente(["1", "E", "1", "S", "S"], [item])
         self.assertEqual(saida, 0, texto)
         self.assertNotIn("salvamentos", self.estado())
         self.assertIn("Ensaio terminado, nada foi salvo", texto)
         self.revisao(["musica"], falha="capa")
-        saida, texto = self.assistente(["1", "1", "1", "S", "S"], [item])
+        saida, texto = self.assistente(["1", "E", "1", "S", "S"], [item])
         self.assertEqual(saida, 2, texto)
         self.assertIn("Nenhum outro item será feito", texto)
         self.assertEqual(self.assistente(["1", "N"], [item])[0], 1)
         self.revisao(["musica"])
-        saida, texto = self.assistente(["1", "S", "2", "1", "S", "S"], [item])
+        saida, texto = self.assistente(["1", "S", "1", "1", "S", "S"], [item])
         self.assertEqual(saida, 0, texto)
         self.assertEqual(self.estado()["itens"][2]["musica"]["db"], -40)
 
     def test_assistente_repete_a_verificacao_que_faltou(self):
         self.montar(falha="sem_cota")
-        self.assertEqual(self.assistente(["1", "2", "1", "S", "S"], [self.item("L-1")])[0], 0)
+        self.assertEqual(self.assistente(["1", "1", "1", "S", "S"], [self.item("L-1")])[0], 0)
         self.pagina.evaluate("""() => { const e = JSON.parse(localStorage.estado); e.falha = '';
             localStorage.estado = JSON.stringify(e); }""")
         saida, texto = self.assistente(["1", "3", "S", "S"], [self.item("L-1")])
@@ -515,7 +523,7 @@ class Testes(unittest.TestCase):
 
     def test_assistente_completa_a_musica_que_faltou(self):
         self.montar(favoritas=[])
-        saida, texto = self.assistente(["1", "2", "1", "S", "S"], [self.item("L-1")])
+        saida, texto = self.assistente(["1", "1", "1", "S", "S"], [self.item("L-1")])
         self.assertEqual(saida, 0, texto)
         self.mudar(favoritas=[LONGA])
         saida, texto = self.assistente(["1", "3", "S", "S"], [self.item("L-1")])
@@ -527,7 +535,7 @@ class Testes(unittest.TestCase):
     def test_assistente_revisao_volta_se_faltou_musica(self):
         self.revisao(["musica", "volume"], favoritas=[])
         item = self.item("R-1")
-        self.assertEqual(self.assistente(["1", "2", "1", "S", "S"], [item])[0], 0)
+        self.assertEqual(self.assistente(["1", "1", "1", "S", "S"], [item])[0], 0)
         self.mudar(favoritas=[LONGA])
         saida, texto = self.assistente(["1", "3", "S", "S"], [item])
         self.assertEqual(saida, 0, texto)
@@ -541,8 +549,8 @@ class Testes(unittest.TestCase):
         self.revisao(["musica"])
         item = self.item("R-1")
         with mock.patch.object(t.Estudio, "abrir_sons", parar), self.assertRaises(KeyboardInterrupt):
-            self.assistente(["1", "2", "1", "S", "S"], [item])
-        saida, texto = self.assistente(["1", "S", "2", "1", "S", "S"], [item])
+            self.assistente(["1", "1", "1", "S", "S"], [item])
+        saida, texto = self.assistente(["1", "S", "1", "1", "S", "S"], [item])
         self.assertEqual(saida, 0, texto)
         self.assertEqual(self.estado()["itens"][2]["musica"]["db"], -40)
         self.ordem.update(tipo="INCLUSAO")
@@ -550,7 +558,7 @@ class Testes(unittest.TestCase):
             del self.ordem[campo]
         self.montar()
         with mock.patch.object(t.Estudio, "abrir_sons", parar), self.assertRaises(KeyboardInterrupt):
-            self.assistente(["1", "2", "1", "S", "S"], [self.item("L-1")])
+            self.assistente(["1", "1", "1", "S", "S"], [self.item("L-1")])
         texto = self.assistente(["1", "S", "S"], [self.item("L-1")])[1]
         self.assertIn("confira você no TikTok", texto)
 
@@ -558,7 +566,7 @@ class Testes(unittest.TestCase):
         self.revisao(["musica"])
         item = self.item("R-1")
         item["ordem"]["pasta"] = str(self.raiz / "sumiu")
-        saida, texto = self.assistente(["1", "1", "1", "S", "S"], [item])
+        saida, texto = self.assistente(["1", "E", "1", "S", "S"], [item])
         self.assertEqual(saida, 1)
         self.assertIn("Google Drive está aberto", texto)
 
@@ -571,10 +579,10 @@ class Testes(unittest.TestCase):
 
     def test_assistente_arquivo_trocado(self):
         (Path(self.ordem["pasta"]) / p.AUDITORIA).write_text(json.dumps({"mp4_sha256": "0" * 64}), encoding="utf-8")
-        saida, texto = self.assistente(["1", "2", "1", "S", "S", "N"], [self.item("L-1")])
+        saida, texto = self.assistente(["1", "1", "1", "S", "S", "N"], [self.item("L-1")])
         self.assertEqual(saida, 1, texto)
         self.assertNotIn("envios", self.estado())
-        saida, texto = self.assistente(["1", "2", "1", "S", "S", "S"], [self.item("L-1")])
+        saida, texto = self.assistente(["1", "1", "1", "S", "S", "S"], [self.item("L-1")])
         self.assertEqual(saida, 0, texto)
 
     def test_volume_aplicado_com_tab(self):
@@ -721,6 +729,24 @@ class Testes(unittest.TestCase):
                 self.assertEqual(saida, 0, r.get("erro"))
                 self.assertTrue(any("Novos recursos de edição" in a for a in r["avisos"]), r["avisos"])
                 self.assertEqual(self.estado()["itens"][2]["musica"]["db"], -40)
+
+    def test_sem_data_se_o_calendario_mudar(self):
+        self.montar(falha="calendario_mudou")
+        r, saida = self.rodar()
+        self.assertEqual(saida, 0, r.get("erro"))
+        self.assertIn("SEM_DATA", r["codigos"])
+        self.assertIn("RASCUNHO_SALVO", r["codigos"])
+        self.assertIsNone(self.estado()["itens"][0]["data"])
+        self.assertTrue(any("marque você" in x for x in r["pendencias"]))
+
+    def test_horario_ocupado(self):
+        meses = "jan fev mar abr mai jun jul ago set out nov dez".split()
+        self.montar(publicadas=[{"titulo": "Caixa de som Kapbom TWS", "data":
+                                 f"{AMANHA.day} de {meses[AMANHA.month - 1]} de {AMANHA.year}, 19:30 (GMT-3) Sao Paulo"}])
+        r, saida = self.rodar()
+        self.assertEqual(saida, 1)
+        self.assertIn("já está ocupado nesta conta por 'Caixa de som Kapbom", r["erro"]["motivo"])
+        self.assertEqual(len(self.estado()["itens"]), 2)
 
     NOVIDADE = {"texto": "Novos recursos de edição adicionados ao Studio", "botao": "Entendi"}
 

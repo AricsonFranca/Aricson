@@ -84,9 +84,9 @@ const doisDig = n => String(n).padStart(2,'0');
 function quando(){ const q=document.getElementById('quando'); if(!q) return; const p=d.data&&d.data.split('-').map(Number);
   let grade=''; if(cal){ const n=new Date(cal.a,cal.m,0).getDate(), v=new Date(cal.a,cal.m-1,1).getDay(), ant=new Date(cal.a,cal.m-1,0).getDate();
     const cel=[...Array(v)].map((_,i)=>`<span aria-disabled="true">${ant-v+1+i}</span>`).concat([...Array(n)].map((_,i)=>`<span onclick="d.data='${cal.a}-${doisDig(cal.m)}-${doisDig(i+1)}';cal=null;quando()">${i+1}</span>`));
-    grade=`<div><div><button onclick="mes(-1)">${'‹'}</button><span>${MESES[cal.m-1]}</span><span>${cal.a}</span><button onclick="mes(1)">${'›'}</button></div><div class="DatePicker__grid">${cel.join('')}</div></div>`; }
+    grade=`<div><div><button onclick="mes(-1)">${'‹'}</button><span>${MESES[cal.m-1]}</span><span>${cal.a}</span><button onclick="mes(1)">${'›'}</button></div><div class="${F('calendario_mudou')?'Novo':'DatePicker'}__grid">${cel.join('')}</div></div>`; }
   const col=(n,passo,i)=>`<div class="col">${[...Array(n)].map((_,k)=>`<div><span onclick="hora(${i},'${doisDig(k*passo)}')">${doisDig(k*passo)}</span></div>`).join('')}</div>`;
-  q.innerHTML=`<div data-e2e="schedule_container"><label><input type="radio" name="q" value="now" ${p?'':'checked'}>Agora</label>
+  q.innerHTML=`<div data-e2e="schedule_container"><label><input type="radio" name="q" value="now" ${p?'':'checked'} onclick="d.data=d.hora=null;cal=null;quando()">Agora</label>
     <label><input type="radio" name="q" value="schedule" ${p?'checked':''} onclick="programar()">Programar</label></div>
   ${p?`<button aria-label="Select time" onclick="horas=!horas;quando()"><span class="Picker__value">${d.hora}</span></button>
   <button aria-label="Select date" onclick="cal=cal?null:{a:${p[0]},m:${p[1]}};quando()"><span class="Picker__value">${p[2]} de ${MESES[p[1]-1].slice(0,3).toLowerCase()} de ${p[0]}</span></button>

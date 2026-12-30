@@ -214,6 +214,8 @@ class Execucao:
         if not completa:
             self.r["avisos"].append(f"a busca de duplicidade leu só {len(publicadas)} publicações, menos de 21 dias")
         for titulo, quando in publicadas:
+            if self.momento and quando and abs((quando - self.momento).total_seconds()) < 60:
+                raise Recusa("ELEGIBILIDADE_DIVERGENTE", f"o horário {quando:%d/%m %H:%M} já está ocupado nesta conta por {titulo.strip()[:80]!r}")
             if conhecido(titulo):
                 raise Recusa("RECONCILIACAO_NECESSARIA", f"já existe publicação ou agendamento com este texto ({quando})")
             repetido = t.repetido_em_48h(titulo, quando, self.plano["produto"], slot)
@@ -300,7 +302,16 @@ class Execucao:
             if self.momento:
                 quero = ((self.momento.year, self.momento.month, self.momento.day), f"{self.momento:%H:%M}")
                 mudou |= tela.horario() != quero
-                tela.programar(self.momento)
+                try:
+                    tela.programar(self.momento)
+                except Exception as erro:
+                    from tela import Parar
+                    if isinstance(erro, Parar) or not self.inclusao or not plano["gravar"]:
+                        raise
+                    self.foto("horario")  # o rascunho vale mesmo sem data: o titular marca ao agendar
+                    tela.sem_data()
+                    self.pendencia("SEM_DATA", f"salvei sem data; marque você {self.momento:%d/%m às %H:%M} ({str(erro)[:150]})")
+                    self.momento = None
         if not plano["gravar"]:
             self.r["avisos"].append("verificações não simuladas, para não gastar o limite diário")
         elif self.inclusao or audio or self.pode("verificacoes"):
@@ -477,7 +488,7 @@ class Execucao:
         self.comprovar(esperado["descricao"], esperado)
         # O piloto só libera o lote se provou tudo o que o lote vai fazer.
         if plano["modo"] == "PILOTO":
-            impedem = {"UI_NAO_PERSISTE_AGENDAMENTO"} | ({"HORARIO_VENCIDO"} if self.pode("horario") else set()) | (
+            impedem = {"UI_NAO_PERSISTE_AGENDAMENTO", "SEM_DATA"} | ({"HORARIO_VENCIDO"} if self.pode("horario") else set()) | (
                 {"PENDENTE_MUSICA_HUMANA", "MUSICA_A_CONFERIR"} if self.pode("musica") or self.pode("volume") else set())
             impedem &= set(self.codigos)
             if impedem:

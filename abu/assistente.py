@@ -135,6 +135,10 @@ def linha(item):
     return f"{quando:%d/%m %H:%M}  {item['nome']}  [{acao}]"
 
 
+def falta_resposta(item):
+    return bool(item.get("texto_proposto") or item.get("perguntas") or item.get("parado"))
+
+
 def confirmar(item):
     """Faz as perguntas próprias do item. Devolve a ordem pronta, ou None se o titular não confirmou."""
     ordem = json.loads(json.dumps(item["ordem"]))
@@ -300,21 +304,28 @@ def conduzir(config, lista, pasta_dados):
     if codigo:
         return codigo
 
-    modo = escolha("\n1 = ENSAIO em um rascunho que já existe (nada é salvo)\n2 = Fazer UM item\n"
-                   "3 = Fazer TODOS os itens abertos, em ordem de horário\nEscolha: ", ["1", "2", "3"])
-    abertos = [i for i in itens if modo != "1" or i["ordem"]["tipo"] == "REVISAO"]
+    livres = [i for i in itens if not falta_resposta(i)]
+    print(f"\n1 = Fazer UM vídeo\n2 = Fazer os {len(livres)} vídeos 100% aprovados, em ordem de horário\n"
+          f"3 = Fazer TODOS os {len(itens)}: antes eu pergunto o que falta em {len(itens) - len(livres)} deles")
+    tem_rascunho = any(i["ordem"]["tipo"] == "REVISAO" for i in itens)
+    if tem_rascunho:
+        print("E = ENSAIO em um rascunho que já existe (nada é salvo)")
+    modo = escolha("Escolha: ", ["1", "2", "3", *(["E", "e"] if tem_rascunho else [])]).upper()
+    ensaio = modo == "E"
+    abertos = livres if modo == "2" else [i for i in itens if not ensaio or i["ordem"]["tipo"] == "REVISAO"]
     if not abertos:
-        print("Nenhum rascunho desta conta está na lista para ensaio.")
+        print("Nenhum vídeo desta conta está 100% aprovado. Use a opção 1 ou 3 para responder o que falta.")
         return 1
     print()
     for n, item in enumerate(abertos, 1):
-        print(f"{n:3} = {linha(item)}" + (f"\n        PARADO: {item['parado']}" if item.get("parado") else ""))
-    if modo != "3":
+        print(f"{n:3} = {linha(item)}" + ("  << falta sua resposta" if falta_resposta(item) and not ensaio else "")
+              + (f"\n        PARADO: {item['parado']}" if item.get("parado") else ""))
+    if modo in ("1", "E"):
         abertos = [abertos[int(escolha("\nQual item? ", [str(n) for n in range(1, len(abertos) + 1)])) - 1]]
     abertos = [i for i in abertos if not i.get("parado")]
 
     # Todas as perguntas vêm antes; depois o robô segue sozinho.
-    if modo == "1":
+    if ensaio:
         trabalho = [(i, dict(i["ordem"])) for i in abertos]
     else:
         trabalho = [(i, confirmar(i)) for i in abertos]
@@ -337,9 +348,9 @@ def conduzir(config, lista, pasta_dados):
     print("\nConferindo as pastas e os arquivos. Pode demorar se o Drive ainda precisar baixar os vídeos.")
     for item, ordem in trabalho:
         print(f"\n{linha(item)}")
-        ordem, relatorio, codigo = conferir({**ordem, "elegibilidade": aprovacao}, pasta_dados, ensaio=modo == "1")
+        ordem, relatorio, codigo = conferir({**ordem, "elegibilidade": aprovacao}, pasta_dados, ensaio=ensaio)
         if codigo:
-            contar(relatorio, codigo, modo == "1")
+            contar(relatorio, codigo, ensaio)
             relatorios.append({"sku": ordem["sku"], "produto": ordem["produto"], **relatorio})
             if codigo == 2:  # vale para a conta toda (disco, trava): não adianta seguir
                 prontos.clear()
@@ -354,15 +365,15 @@ def conduzir(config, lista, pasta_dados):
     for n, (item, ordem) in enumerate(prontos, 1):
         print(f"\n[{n}/{len(prontos)}] {linha(item)}")
         relatorio, codigo = executar(ordem, pasta_dados)
-        contar(relatorio, codigo, modo == "1")
+        contar(relatorio, codigo, ensaio)
         relatorios.append({"sku": ordem["sku"], "produto": ordem["produto"], **relatorio})
-        if modo != "1":
+        if not ensaio:
             gravar_tabela(destino, relatorios)  # a cada item, para não se perder se algo interromper
         if codigo == 2:
             print("\nO robô parou esta conta. Nenhum outro item será feito até você conferir.")
             break
         time.sleep(3)
-    if modo != "1":
+    if not ensaio:
         gravar_tabela(destino, relatorios)
         print(f"\nTabela para abrir no Excel: {destino}")
     print(f"Fotos de cada passo: {pasta_dados / 'evidencias'}")
